@@ -1,0 +1,42 @@
+# Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
+# SPDX-License-Identifier: MIT
+
+name: Set up TARCAC
+description: Python with locked uv dependencies and optional embedded llama.cpp runner
+inputs:
+  portable:
+    description: "true for portable Linux executable builds using uv-managed Python"
+    default: "false"
+  build-llm:
+    description: "true to compile the native tarcac-llm local GGUF runner"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: inputs.portable != 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - if: inputs.portable != 'true'
+      run: uv sync --locked --python-preference only-system
+      shell: bash
+    - if: inputs.portable == 'true'
+      run: uv sync --locked --python-preference only-managed --python 3.13
+      shell: bash
+    - if: inputs.build-llm == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: llm
+      with:
+        path: llm/build/bin
+        key: llm-${{ runner.os }}-${{ inputs.portable }}-${{ hashFiles('llm/*') }}
+    - if: inputs.build-llm == 'true' && steps.llm.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      run: |
+        cmake -S llm -B llm/build -A x64
+        cmake --build llm/build --config Release --target tarcac-llm --parallel 4
+      shell: bash
+    - if: inputs.build-llm == 'true' && steps.llm.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      run: |
+        cmake -S llm -B llm/build -DCMAKE_BUILD_TYPE=Release
+        cmake --build llm/build --target tarcac-llm --parallel 4
+      shell: bash

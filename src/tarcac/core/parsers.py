@@ -1,0 +1,380 @@
+# Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
+# SPDX-License-Identifier: MIT
+
+"""Multi-format log parser and event normalizer for OS and application logs."""
+
+from __future__ import annotations
+
+import json
+import re
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from typing import Any
+
+from tarcac.core.models import LogEvent, Severity, clean_text
+
+MAX_MESSAGE_LEN = 1200
+MAX_EVENTS_PER_SOURCE = 25_000
+
+_ISO_LINE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)\s+"
+    r"(?:[\[\(]?(?P<lvl>TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|CRIT(?:ICAL)?|FATAL|ALERT|EMERG)[\]\)]?\s+)?"
+    r"(?:(?P<prog>[A-Za-z0-9_.\-/]{1,48})(?:\[\d+\])?:\s+)?(?P<msg>.*)$",
+    re.IGNORECASE,
+)
+_SYSLOG_3164 = re.compile(
+    r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
+    r"(?P<host>\S+)\s+(?P<prog>[A-Za-z0-9_.\-/]{1,48})(?:\[\d+\])?:\s*(?P<msg>.*)$"
+)
+_BRACKET_LEVEL = re.compile(
+    r"\b(?P<lvl>CRITICAL|FATAL|PANIC|EMERG|ALERT|ERROR|ERR|FAIL(?:ED|URE)?|WARNING|WARN|NOTICE|INFO|DEBUG|TRACE)\b",
+    re.IGNORECASE,
+)
+_EVENT_ID_HINT = re.compile(r"\b(?:Event\s*ID|EventID)\s*[:=#]?\s*(\d{1,6})\b", re.IGNORECASE)
+_CONTINUATION = re.compile(
+    r"^(?:\s{2,}\S|\t\S|\s*(?:Caused by:|Traceback \(most recent call last\):|\.\.\.\s+\d+\s+more|--- End of))"
+)
+
+_LEVEL_MAP: dict[str, Severity] = {
+    "emerg": Severity.CRITICAL,
+    "emergency": Severity.CRITICAL,
+    "alert": Severity.CRITICAL,
+    "crit": Severity.CRITICAL,
+    "critical": Severity.CRITICAL,
+    "fatal": Severity.CRITICAL,
+    "panic": Severity.CRITICAL,
+    "0": Severity.CRITICAL,
+    "1": Severity.CRITICAL,
+    "2": Severity.CRITICAL,
+    "err": Severity.ERROR,
+    "error": Severity.ERROR,
+    "fail": Severity.ERROR,
+    "failed": Severity.ERROR,
+    "failure": Severity.ERROR,
+    "3": Severity.ERROR,
+    "warn": Severity.WARNING,
+    "warning": Severity.WARNING,
+    "4": Severity.WARNING,
+    "notice": Severity.INFO,
+    "info": Severity.INFO,
+    "information": Severity.INFO,
+    "5": Severity.INFO,
+    "6": Severity.INFO,
+    "debug": Severity.DEBUG,
+    "trace": Severity.DEBUG,
+    "7": Severity.DEBUG,
+}
+
+
+def map_severity(token: str | int | None, fallback_text: str = "") -> Severity:
+    """Normalize a level name or numeric syslog/Windows Event level to Severity."""
+    if token is not None:
+        key = str(token).strip().lower()
+        if key in _LEVEL_MAP:
+            return _LEVEL_MAP[key]
+    if fallback_text:
+        match = _BRACKET_LEVEL.search(fallback_text[:240])
+        if match:
+            return _LEVEL_MAP.get(match.group("lvl").lower(), Severity.INFO)
+    return Severity.INFO
+
+
+def parse_timestamp(raw: str | int | float | None) -> datetime | None:
+    """Parse ISO-8601, epoch (s/ms/us), or RFC-3164 syslog timestamps into UTC datetime."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        return _from_epoch(float(raw))
+    text = str(raw).strip()
+    if text.isdigit():
+        return _from_epoch(float(text))
+    normalized = text.replace(",", ".").replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return _parse_syslog_date(text)
+
+
+def _from_epoch(value: float) -> datetime | None:
+    if value > 1e14:  # microseconds (journald __REALTIME_TIMESTAMP)
+        value /= 1_000_000.0
+    elif value > 1e11:  # milliseconds
+        value /= 1_000.0
+    try:
+        return datetime.fromtimestamp(value, tz=UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _parse_syslog_date(text: str) -> datetime | None:
+    year = datetime.now(tz=UTC).year
+    for fmt in ("%b %d %H:%M:%S %Y", "%Y/%m/%d %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+        candidate = f"{text} {year}" if fmt.startswith("%b") else text
+        try:
+            return datetime.strptime(candidate, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_event_id(text: str) -> str:
+    match = _EVENT_ID_HINT.search(text[:300])
+    return match.group(1) if match else ""
+
+
+def _first_present(obj: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if obj.get(key) not in (None, ""):
+            return obj[key]
+    return None
+
+
+def _parse_json_line(
+    line: str,
+    source_id: str,
+    source_name: str,
+    line_number: int,
+    default_program: str,
+) -> LogEvent | None:
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    ts_val = _first_present(
+        obj, ("timestamp", "@timestamp", "time", "ts", "__REALTIME_TIMESTAMP", "TimeCreated")
+    )
+    msg_val = _first_present(obj, ("message", "MESSAGE", "msg", "error", "RenderedDescription"))
+    msg_str = clean_text(
+        str(msg_val if msg_val is not None else json.dumps(obj, ensure_ascii=False)), MAX_MESSAGE_LEN
+    )
+    lvl_val = _first_present(obj, ("level", "severity", "PRIORITY", "Level"))
+    prog_val = (
+        _first_present(
+            obj, ("SYSLOG_IDENTIFIER", "_SYSTEMD_UNIT", "service", "logger", "ProviderName", "program")
+        )
+        or default_program
+    )
+    raw_id = _first_present(obj, ("EventID", "event_id", "Id"))
+    event_id = str(raw_id) if raw_id is not None else _extract_event_id(msg_str)
+    return LogEvent(
+        source_id=source_id,
+        source_name=source_name,
+        line_number=line_number,
+        timestamp=parse_timestamp(ts_val),
+        severity=map_severity(lvl_val, msg_str),
+        program=clean_text(str(prog_val), 80),
+        message=msg_str,
+        event_id=clean_text(event_id, 24),
+        raw_excerpt=clean_text(line, 400),
+    )
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _win_level_to_severity(level_text: str) -> Severity:
+    mapping = {
+        "1": Severity.CRITICAL,
+        "2": Severity.ERROR,
+        "3": Severity.WARNING,
+        "4": Severity.INFO,
+        "5": Severity.DEBUG,
+    }
+    return mapping.get(level_text.strip(), Severity.INFO)
+
+
+def parse_windows_xml(
+    text: str,
+    source_id: str,
+    source_name: str,
+    default_program: str = "windows-event",
+) -> list[LogEvent]:
+    """Parse Windows Event Log XML output (e.g. from wevtutil qe /f:xml)."""
+    wrapped = text.strip()
+    if not wrapped:
+        return []
+    if not wrapped.startswith("<Events"):
+        wrapped = f"<Events>{wrapped}</Events>"
+    try:
+        root = ET.fromstring(wrapped)  # noqa: S314
+    except ET.ParseError:
+        return []
+    events: list[LogEvent] = []
+    for idx, elem in enumerate(root.iter(), start=1):
+        if _strip_ns(elem.tag) != "Event":
+            continue
+        event = _xml_event_to_log_event(elem, source_id, source_name, idx, default_program)
+        if event is not None:
+            events.append(event)
+        if len(events) >= MAX_EVENTS_PER_SOURCE:
+            break
+    return events
+
+
+def _xml_event_to_log_event(
+    elem: ET.Element,
+    source_id: str,
+    source_name: str,
+    index: int,
+    default_program: str,
+) -> LogEvent | None:
+    provider = default_program
+    event_id = ""
+    level = "4"
+    ts_raw: str | None = None
+    data_parts: list[str] = []
+    for child in elem.iter():
+        tag = _strip_ns(child.tag)
+        if tag == "Provider" and child.attrib.get("Name"):
+            provider = child.attrib["Name"]
+        elif tag == "EventID" and child.text:
+            event_id = child.text.strip()
+        elif tag == "Level" and child.text:
+            level = child.text.strip()
+        elif tag == "TimeCreated" and child.attrib.get("SystemTime"):
+            ts_raw = child.attrib["SystemTime"]
+        elif tag in ("Data", "Message") and child.text and child.text.strip():
+            key = child.attrib.get("Name", "")
+            val = child.text.strip()
+            data_parts.append(f"{key}={val}" if key else val)
+    message = "; ".join(data_parts) or f"Event {event_id} from {provider}"
+    return LogEvent(
+        source_id=source_id,
+        source_name=source_name,
+        line_number=index,
+        timestamp=parse_timestamp(ts_raw),
+        severity=_win_level_to_severity(level),
+        program=clean_text(provider, 80),
+        message=clean_text(message, MAX_MESSAGE_LEN),
+        event_id=clean_text(event_id, 24),
+        raw_excerpt=clean_text(message, 400),
+    )
+
+
+def _parse_text_line(
+    line: str,
+    source_id: str,
+    source_name: str,
+    line_number: int,
+    default_program: str,
+) -> LogEvent:
+    iso = _ISO_LINE.match(line)
+    if iso:
+        msg = clean_text(iso.group("msg"), MAX_MESSAGE_LEN)
+        prog = clean_text(iso.group("prog") or default_program, 80)
+        return LogEvent(
+            source_id=source_id,
+            source_name=source_name,
+            line_number=line_number,
+            timestamp=parse_timestamp(iso.group("ts")),
+            severity=map_severity(iso.group("lvl"), msg),
+            program=prog,
+            message=msg,
+            event_id=_extract_event_id(msg),
+            raw_excerpt=clean_text(line, 400),
+        )
+    sys_match = _SYSLOG_3164.match(line)
+    if sys_match:
+        ts_str = f"{sys_match.group('mon')} {sys_match.group('day')} {sys_match.group('time')}"
+        msg = clean_text(sys_match.group("msg"), MAX_MESSAGE_LEN)
+        return LogEvent(
+            source_id=source_id,
+            source_name=source_name,
+            line_number=line_number,
+            timestamp=parse_timestamp(ts_str),
+            severity=map_severity(None, msg),
+            program=clean_text(sys_match.group("prog"), 80),
+            message=msg,
+            event_id=_extract_event_id(msg),
+            raw_excerpt=clean_text(line, 400),
+        )
+    msg = clean_text(line, MAX_MESSAGE_LEN)
+    return LogEvent(
+        source_id=source_id,
+        source_name=source_name,
+        line_number=line_number,
+        timestamp=None,
+        severity=map_severity(None, msg),
+        program=clean_text(default_program, 80),
+        message=msg,
+        event_id=_extract_event_id(msg),
+        raw_excerpt=clean_text(line, 400),
+    )
+
+
+def _merge_continuation(previous: LogEvent, extra_line: str) -> LogEvent:
+    merged_msg = clean_text(f"{previous.message} | {extra_line.strip()}", MAX_MESSAGE_LEN)
+    return LogEvent(
+        source_id=previous.source_id,
+        source_name=previous.source_name,
+        line_number=previous.line_number,
+        timestamp=previous.timestamp,
+        severity=previous.severity,
+        program=previous.program,
+        message=merged_msg,
+        event_id=previous.event_id,
+        raw_excerpt=previous.raw_excerpt,
+    )
+
+
+def parse_log_text(
+    text: str,
+    source_id: str,
+    source_name: str,
+    default_program: str = "",
+) -> list[LogEvent]:
+    """Auto-detect and parse XML, JSONL, syslog, ISO-timestamped, or plain-text log content."""
+    program = default_program or source_name
+    stripped = text.lstrip()
+    if stripped.startswith(("<Event", "<Events", "<?xml")):
+        xml_events = parse_windows_xml(stripped, source_id, source_name, program)
+        if xml_events:
+            return xml_events
+
+    events: list[LogEvent] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        if raw_line.lstrip().startswith("{"):
+            parsed_json = _parse_json_line(raw_line, source_id, source_name, line_no, program)
+            if parsed_json is not None:
+                events.append(parsed_json)
+                if len(events) >= MAX_EVENTS_PER_SOURCE:
+                    break
+                continue
+        if events and _CONTINUATION.match(raw_line):
+            events[-1] = _merge_continuation(events[-1], raw_line)
+            continue
+        events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program))
+        if len(events) >= MAX_EVENTS_PER_SOURCE:
+            break
+    return events
+
+
+def parse_json_array(
+    data: Any,
+    source_id: str,
+    source_name: str,
+    default_program: str = "",
+) -> list[LogEvent]:
+    """Parse a JSON list of event objects."""
+    if not isinstance(data, list):
+        return []
+    events: list[LogEvent] = []
+    for idx, item in enumerate(data[:MAX_EVENTS_PER_SOURCE], start=1):
+        if isinstance(item, dict):
+            ev = _parse_json_line(
+                json.dumps(item, ensure_ascii=False),
+                source_id,
+                source_name,
+                idx,
+                default_program or source_name,
+            )
+            if ev is not None:
+                events.append(ev)
+    return events

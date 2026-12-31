@@ -1,0 +1,53 @@
+Troubleshooting and Root Cause Analysis Checker (TARCAC)
+Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
+Licensed under the MIT License (see LICENSE).
+
+TARCAC includes or builds upon open-source work by others. Each component retains its own license.
+In the desktop application, About > Credits and About > Licenses... list these attributions and license texts.
+
+Qt and PySide6 (used unmodified as separate dynamic libraries inside the packaged programs)
+  Copyright (c) The Qt Company Ltd. and other contributors.
+  LGPL-3.0. https://doc.qt.io/qtforpython-6/licenses.html
+  Source code for the version of PySide6-Essentials pinned in uv.lock:
+    https://download.qt.io/official_releases/qt/ and https://download.qt.io/official_releases/QtForPython/
+    or the matching tag in https://github.com/qt/qtbase, https://github.com/qt/qtsvg,
+    https://github.com/qt/qtimageformats, and https://github.com/pyside/pyside-setup
+  You may rebuild TARCAC from source against another compatible version of Qt/PySide6.
+  This software is based in part on the work of the Independent JPEG Group.
+  Portions of this software are copyright (c) The FreeType Project (https://freetype.org). All rights reserved.
+
+llama.cpp (optional local GGUF inference engine, built from source via llm/CMakeLists.txt)
+  Copyright (c) 2023-2026 The ggml authors. MIT. https://github.com/ggml-org/llama.cpp
+  Includes JSON for Modern C++ (MIT), cpp-httplib (MIT), wuffs (Apache-2.0 or MIT), xxHash (BSD-2-Clause),
+  and when built with GPU support: Vulkan-Headers, shaderc, and SPIRV-Tools (Apache-2.0), SPIRV-Headers (MIT),
+  and glslang (BSD-3-Clause).
+
+certifi (used unmodified)
+  MPL-2.0. https://github.com/certifi/python-certifi
+
+python-build-standalone (builds the Python runtime bundled in the portable Linux binary)
+  By Gregory Szorc, Astral, and contributors.
+  MPL-2.0 for build tooling (not shipped inside TARCAC). https://github.com/astral-sh/python-build-standalone
+
+Libraries and tools used by TARCAC:
+  MASW (architecture & design inspiration)  Stephan Busch and Insomniac-VibeLabs  MIT
+      https://github.com/Insomniac-VibeLabs/Malware-Analyzer-and-Signature-Writer
+  MCP Python SDK                            The Model Context Protocol project    MIT
+      https://github.com/modelcontextprotocol/python-sdk
+  keyring                                   Kang Zhang, Jason R. Coombs et al.    MIT
+      https://github.com/jaraco/keyring
+  Python                                    Python Software Foundation            PSF-2.0
+      https://www.python.org/
+  PyInstaller bootloader                    The PyInstaller Development Team      GPL-2.0 with bootloader exception
+      https://pyinstaller.org/
+  libxcb and libxkbcommon (Linux binary)    The X.Org / xkbcommon authors         MIT
+      https://xcb.freedesktop.org/ and https://xkbcommon.org/
+  ICU (Linux binary, for Qt)                Unicode, Inc.                         Unicode-3.0
+      https://icu.unicode.org/
+  Pydantic                                  Samuel Colvin and contributors        MIT
+      https://github.com/pydantic/pydantic
+  Starlette / Uvicorn / HTTPX               Encode OSS Ltd. and contributors      BSD-3-Clause
+      https://github.com/encode
+  AnyIO                                     Alex Gronholm and contributors        MIT
+      https://github.com/agronholm/anyio
+  Microsoft Visual C++ Runtime (Windows)    Redistributed under Visual Studio redistribution terms

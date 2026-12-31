@@ -1,0 +1,20 @@
+# Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
+# SPDX-License-Identifier: MIT
+
+version = 1
+
+test_patterns = ["tests/**"]
+exclude_patterns = ["src/tarcac/data/**"]
+
+[[analyzers]]
+name = "python"
+
+  [analyzers.meta]
+  runtime_version = "3.x.x"
+  max_line_length = 110
+
+[[analyzers]]
+name = "cxx"
+
+[[analyzers]]
+name = "secrets"

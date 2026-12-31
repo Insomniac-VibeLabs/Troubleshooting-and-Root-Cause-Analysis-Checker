@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
+# SPDX-License-Identifier: MIT
+
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+*.egg-info/
+vendor/
+llm/build/
+TARCAC data/
+*.gguf
+*.bin
+.DS_Store
+Thumbs.db
