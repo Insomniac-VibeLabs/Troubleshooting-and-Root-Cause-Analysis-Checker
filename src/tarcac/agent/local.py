@@ -140,6 +140,7 @@ class InvestigationConfig:
     api_key: str = ""
     allow_remote: bool = False
     allow_live_inspection: bool = False
+    include_raw_logs: bool = True
     max_steps: int = MAX_STEPS
 
 
@@ -195,11 +196,12 @@ def investigate_session(
         allow_live_inspection=config.allow_live_inspection,
     )
     send = _build_sender(config, gguf_runner)
+    initial_context = tools.build_raw_context() if config.include_raw_logs else tools.get_overview()
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": INSTRUCTIONS},
         {
             "role": "user",
-            "content": (f"{question.strip()}\n\nInitial session overview:\n{tools.get_overview()}"),
+            "content": (f"{question.strip()}\n\nCollected session & raw log context:\n{initial_context}"),
         },
     ]
     tool_schemas = tools.openai_schemas()

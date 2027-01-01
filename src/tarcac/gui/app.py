@@ -17,7 +17,6 @@ from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -44,9 +43,15 @@ from tarcac.core.session import Session
 from tarcac.core.time_utils import IncidentWindow, local_timezone, parse_user_timestamp
 from tarcac.gui.ai_panel import AiPanel
 from tarcac.gui.feedback import ErrorFeedbackDialog, LogWindow
+from tarcac.gui.overview_pane import OverviewPane
 from tarcac.gui.story_graph import StoryGraphWidget
 from tarcac.gui.theme import app_icon, apply_theme, load_theme_name, mono, save_theme_name
-from tarcac.gui.window_bar import ClickableMetricCard, NumericTableItem, ScanWindowDialog, TimeWindowBar
+from tarcac.gui.window_bar import NumericTableItem, ScanWindowDialog, TimeWindowBar
+
+_TAB_OVERVIEW = 0
+_TAB_STORY = 1
+_TAB_SOURCES = 2
+_TAB_EXPLORER = 3
 
 
 class _ScanWorker(QThread):
@@ -77,7 +82,7 @@ class _ScanWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    """TARCAC main desktop application window."""
+    """TARCAC main desktop application window with multi-pane drill-down and docked AI pane."""
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -86,7 +91,7 @@ class MainWindow(QMainWindow):
         apply_theme(self._app, self._theme_name)
         self.setWindowTitle(f"TARCAC {__version__} — Troubleshooting & Root Cause Analysis Checker")
         self.setWindowIcon(app_icon())
-        self.resize(1300, 840)
+        self.resize(1340, 860)
         self.setAcceptDrops(True)
 
         self.session = Session()
@@ -116,11 +121,14 @@ class MainWindow(QMainWindow):
         self._add_action(bar, "Scoped Privileged Collect...", self._start_privileged_collect)
         bar.addSeparator()
 
-        ai_btn = QPushButton("Investigate with AI")
-        ai_btn.setProperty("role", "ai")
-        ai_btn.setToolTip("Open AI Root Cause Investigation (local GGUF, Ollama, LM Studio, HTTPS, or MCP)")
-        ai_btn.clicked.connect(self._open_ai_general)
-        bar.addWidget(ai_btn)
+        self.ai_toolbar_btn = QPushButton("Investigate with AI")
+        self.ai_toolbar_btn.setProperty("role", "ai")
+        self.ai_toolbar_btn.setCheckable(True)
+        self.ai_toolbar_btn.setToolTip(
+            "Open or hide the docked AI Investigator pane (runs directly on RAW logs — local GGUF, Ollama, LM Studio, HTTPS, or MCP)"
+        )
+        self.ai_toolbar_btn.toggled.connect(self._set_ai_pane_visible)
+        bar.addWidget(self.ai_toolbar_btn)
 
         bar.addSeparator()
         self._add_action(bar, "Export Report...", self._export_report)
@@ -139,7 +147,7 @@ class MainWindow(QMainWindow):
     def _build_body(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 10, 14, 10)
+        root.setContentsMargins(12, 8, 12, 8)
         root.setSpacing(8)
 
         self.priv_banner = QLabel("")
@@ -151,116 +159,30 @@ class MainWindow(QMainWindow):
         self.time_bar.timezone_changed.connect(self._on_tz_changed)
         root.addWidget(self.time_bar)
 
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_overview_tab(), "Overview")
-        self.tabs.addTab(self._build_findings_tab(), "Low-Hanging Fruit")
-        self.tabs.addTab(self._build_story_tab(), "Story Graph & Timeline")
-        self.tabs.addTab(self._build_sources_tab(), "Sources & Software")
+        self.overview_pane = OverviewPane(self.session, self)
+        self.overview_pane.pivot_requested.connect(self._pivot_finding_id)
+        self.overview_pane.raw_log_requested.connect(self._jump_to_log_line)
+        self.overview_pane.ai_finding_requested.connect(self._ask_ai_finding)
+        self.overview_pane.ai_raw_requested.connect(self._open_ai_raw)
+        self.overview_pane.open_story_tab.connect(lambda: self.tabs.setCurrentIndex(_TAB_STORY))
+        self.overview_pane.open_sources_tab.connect(self._jump_sources)
+        self.tabs.addTab(self.overview_pane, "Overview")
+        self.tabs.addTab(self._build_story_tab(), "Story Graph && Timeline")
+        self.tabs.addTab(self._build_sources_tab(), "Sources && Software")
         self.tabs.addTab(self._build_explorer_tab(), "Log Explorer")
-        self.ai_panel = AiPanel(self.session, self.show_error, self._refresh_views)
-        self.tabs.addTab(self.ai_panel, "AI Investigation")
-        root.addWidget(self.tabs, 1)
+        self.main_splitter.addWidget(self.tabs)
+
+        self.ai_panel = AiPanel(self.session, self.show_error, self._refresh_views, self)
+        self.ai_panel.close_requested.connect(lambda: self.ai_toolbar_btn.setChecked(False))
+        self.ai_panel.setVisible(False)
+        self.main_splitter.addWidget(self.ai_panel)
+        self.main_splitter.setSizes([860, 460])
+
+        root.addWidget(self.main_splitter, 1)
         self.setCentralWidget(central)
-
-    def _build_overview_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        hint = QLabel("Click any metric card below to jump straight to those items sorted by impact:")
-        hint.setProperty("role", "muted")
-        layout.addWidget(hint)
-
-        cards_row = QHBoxLayout()
-        self._cards: dict[str, ClickableMetricCard] = {}
-        card_specs = (
-            (
-                "critical",
-                "Critical",
-                "Filter Low-Hanging Fruit to Critical issues",
-                lambda: self._jump_findings("critical"),
-            ),
-            ("errors", "Errors", "Filter Low-Hanging Fruit to Errors", lambda: self._jump_findings("error")),
-            (
-                "warnings",
-                "Warnings",
-                "Filter Low-Hanging Fruit to Warnings",
-                lambda: self._jump_findings("warning"),
-            ),
-            (
-                "clusters",
-                "Incident Clusters",
-                "Open Story Graph & Correlated Timeline",
-                lambda: self.tabs.setCurrentIndex(2),
-            ),
-            ("sources", "Log Sources", "Open Sources sorted by error count", lambda: self._jump_sources(0)),
-            (
-                "access_gaps",
-                "Access Gaps",
-                "Open skipped protected logs & least-privilege fixes",
-                lambda: self._jump_sources(2),
-            ),
-        )
-        for key, title, tip, cb in card_specs:
-            card = ClickableMetricCard(title, tip, cb, self)
-            self._cards[key] = card
-            cards_row.addWidget(card)
-        layout.addLayout(cards_row)
-
-        self.overview_text = QPlainTextEdit()
-        self.overview_text.setReadOnly(True)
-        self.overview_text.setFont(mono(10))
-        self.overview_text.setPlaceholderText(
-            "Click 'Scan This System' for a least-privilege read-only scan, or upload/drop log files or ZIP/tar archives."
-        )
-        layout.addWidget(self.overview_text, 1)
-        return page
-
-    def _build_findings_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-
-        filter_row = QHBoxLayout()
-        filter_row.addWidget(QLabel("Severity:"))
-        self.sev_filter = QComboBox()
-        self.sev_filter.addItems(["All", "critical", "error", "warning"])
-        self.sev_filter.currentTextChanged.connect(self._refresh_findings_table)
-        filter_row.addWidget(self.sev_filter)
-        filter_row.addStretch(1)
-
-        self.pivot_btn = QPushButton("Pivot Across Logs & Show Story Graph")
-        self.pivot_btn.setProperty("role", "primary")
-        self.pivot_btn.clicked.connect(self._pivot_selected_finding)
-        filter_row.addWidget(self.pivot_btn)
-
-        self.ai_finding_btn = QPushButton("Investigate Selected with AI")
-        self.ai_finding_btn.setProperty("role", "ai")
-        self.ai_finding_btn.clicked.connect(self._ask_ai_selected_finding)
-        filter_row.addWidget(self.ai_finding_btn)
-        layout.addLayout(filter_row)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        self.findings_table = QTableWidget(0, 6)
-        self.findings_table.setHorizontalHeaderLabels(
-            ["ID", "Severity", "Category", "Rule", "Count", "Title"]
-        )
-        self.findings_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self.findings_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.findings_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.findings_table.setSortingEnabled(True)
-        self.findings_table.itemSelectionChanged.connect(self._show_selected_finding)
-        self.findings_table.doubleClicked.connect(self._pivot_selected_finding)
-        splitter.addWidget(self.findings_table)
-
-        self.finding_detail = QPlainTextEdit()
-        self.finding_detail.setReadOnly(True)
-        self.finding_detail.setFont(mono(10))
-        splitter.addWidget(self.finding_detail)
-        splitter.setSizes([340, 260])
-        layout.addWidget(splitter, 1)
-        return page
 
     def _build_story_tab(self) -> QWidget:
         page = QWidget()
@@ -269,7 +191,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         self.why_banner = QLabel(
-            "Select any Finding and click 'Pivot Across Logs & Show Story Graph' (or select a Timeline cluster below) "
+            "Select any problem in Overview and click 'Pivot & Open Story Graph' (or pick a cluster below) "
             "to trace preceding causes and cascading symptoms across all logs."
         )
         self.why_banner.setWordWrap(True)
@@ -290,7 +212,7 @@ class MainWindow(QMainWindow):
         self.repivot_btn.clicked.connect(self._repivot_selected_node)
         self.jump_log_btn = QPushButton("Inspect Node in Log Explorer")
         self.jump_log_btn.clicked.connect(self._jump_selected_node_to_log)
-        self.ai_story_btn = QPushButton("Hand Story Chain to AI")
+        self.ai_story_btn = QPushButton("Ask AI About This Chain")
         self.ai_story_btn.setProperty("role", "ai")
         self.ai_story_btn.clicked.connect(self._ask_ai_story)
         node_actions.addWidget(self.repivot_btn)
@@ -319,7 +241,7 @@ class MainWindow(QMainWindow):
         b_layout.addWidget(sub_split, 1)
 
         splitter.addWidget(bottom)
-        splitter.setSizes([310, 290])
+        splitter.setSizes([320, 280])
         layout.addWidget(splitter, 1)
         return page
 
@@ -360,7 +282,7 @@ class MainWindow(QMainWindow):
 
         bar = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search across all collected logs (text or regex)...")
+        self.search_input.setPlaceholderText("Search across all collected raw logs (text or regex)...")
         self.search_input.returnPressed.connect(self._run_search)
         self.regex_check = QCheckBox("Regex")
         search_btn = QPushButton("Search")
@@ -386,13 +308,59 @@ class MainWindow(QMainWindow):
         if dropped:
             self._run_worker("upload", target_paths=dropped)
 
-    def _jump_findings(self, severity: str) -> None:
-        self.sev_filter.setCurrentText(severity)
-        self.tabs.setCurrentIndex(1)
-        self.findings_table.sortItems(4, Qt.SortOrder.DescendingOrder)
+    def _set_ai_pane_visible(self, visible: bool) -> None:
+        self.ai_panel.setVisible(visible)
+        if visible:
+            total = max(self.width(), 1200)
+            self.main_splitter.setSizes([int(total * 0.62), int(total * 0.38)])
+            self.ai_panel.prompt_edit.setFocus()
+
+    def _open_ai_pane(self) -> None:
+        if not self.ai_toolbar_btn.isChecked():
+            self.ai_toolbar_btn.setChecked(True)
+        else:
+            self._set_ai_pane_visible(True)
+
+    def _open_ai_raw(self) -> None:
+        self._open_ai_pane()
+        self.ai_panel.raw_data_check.setChecked(True)
+        self.ai_panel.focus_with_prompt(
+            "Inspect the RAW collected logs directly using get_raw_events and get_raw_log_tails "
+            "(do not rely only on TARCAC's rules). Explain in plain English what issues exist, why they "
+            "occurred, what to do next, cite exact log lines, and call save_rca."
+        )
+
+    def _ask_ai_finding(self, finding_id: str) -> None:
+        finding = next((f for f in self.session.findings if f.finding_id == finding_id), None)
+        if finding is None:
+            self._open_ai_raw()
+            return
+        self._open_ai_pane()
+        self.ai_panel.raw_data_check.setChecked(True)
+        self.ai_panel.focus_with_prompt(
+            f"Investigate '{finding.title}' ({finding.finding_id}) using BOTH raw logs "
+            f"(get_raw_events / read_log_chunk) AND pivot_finding('{finding.finding_id}'). "
+            "Verify from raw log lines WHY this happened (check crash dumps, storage health, recent updates, "
+            "or drivers if live inspection is enabled). Explain clearly in plain English first, then cite exact "
+            "raw evidence lines and call save_rca."
+        )
+
+    def _ask_ai_story(self) -> None:
+        if self._current_pivot is None:
+            self._open_ai_raw()
+            return
+        ev = self._current_pivot.pivot_event
+        self._open_ai_pane()
+        self.ai_panel.raw_data_check.setChecked(True)
+        self.ai_panel.focus_with_prompt(
+            f"Inspect the RAW log context around {ev.source_name}:{ev.line_number} ({ev.program}) using "
+            f"read_log_chunk('{ev.source_id}', {max(1, ev.line_number - 25)}, 60) and "
+            f"pivot_event('{ev.source_id}', {ev.line_number}). Explain in plain English why this chain happened, "
+            "verify with read-only live inspection if enabled, and call save_rca."
+        )
 
     def _jump_sources(self, sub_index: int) -> None:
-        self.tabs.setCurrentIndex(3)
+        self.tabs.setCurrentIndex(_TAB_SOURCES)
         self.sources_sub.setCurrentIndex(sub_index)
         if sub_index == 0:
             self.sources_table.sortItems(5, Qt.SortOrder.DescendingOrder)
@@ -418,7 +386,7 @@ class MainWindow(QMainWindow):
         gaps = len(self.session.access_gaps)
         text = f"Privilege posture: {priv.summary}"
         if gaps:
-            text += f" | {gaps} protected log(s) skipped — click the 'Access Gaps' card for least-privilege fixes."
+            text += f" | {gaps} protected log(s) skipped — click 'Access Gaps' for least-privilege fixes."
             self.priv_banner.setProperty("role", "caution")
         else:
             self.priv_banner.setProperty("role", "ok")
@@ -494,80 +462,23 @@ class MainWindow(QMainWindow):
         self.show_error("Collection / Analysis Failed", msg, err, getattr(err, "hint", ""))
 
     def _refresh_views(self) -> None:
-        counts = self.session.summary_counts()
-        for key, card in self._cards.items():
-            card.set_value(counts.get(key, 0), alert=key == "critical")
         self.time_bar.set_tz_summary(self.session.timezone_summary())
         self._refresh_privilege_banner()
-        self.overview_text.setPlainText(self.session.export_markdown(redact=False))
-        self._refresh_findings_table()
+        self.overview_pane.refresh()
         self._refresh_timeline_table()
         self._refresh_sources_tables()
 
-    def _selected_finding_id(self) -> str:
-        row = self.findings_table.currentRow()
-        if row < 0:
-            return ""
-        item = self.findings_table.item(row, 0)
-        return item.text() if item else ""
-
-    def _refresh_findings_table(self) -> None:
-        want = self.sev_filter.currentText()
-        rows = [f for f in self.session.findings if want in ("All", f.severity.value)]
-        self.findings_table.setSortingEnabled(False)
-        self.findings_table.setRowCount(len(rows))
-        for idx, f in enumerate(rows):
-            self.findings_table.setItem(idx, 0, QTableWidgetItem(f.finding_id))
-            self.findings_table.setItem(idx, 1, QTableWidgetItem(f.severity.value.upper()))
-            self.findings_table.setItem(idx, 2, QTableWidgetItem(f.category))
-            self.findings_table.setItem(idx, 3, QTableWidgetItem(f.rule_id))
-            self.findings_table.setItem(idx, 4, NumericTableItem(f.occurrences))
-            self.findings_table.setItem(idx, 5, QTableWidgetItem(f.title))
-        self.findings_table.setSortingEnabled(True)
-
-    def _show_selected_finding(self) -> None:
-        fid = self._selected_finding_id()
-        finding = next((f for f in self.session.findings if f.finding_id == fid), None)
-        if finding is None:
-            return
-        pivot = self.session.pivot_finding(fid)
-        lines = [
-            f"[{finding.severity.value.upper()}] {finding.title} ({finding.rule_id})",
-            f"Category: {finding.category} | Occurrences: {finding.occurrences} | Window: {finding.first_seen} -> {finding.last_seen}",
-            "",
-            f"Diagnosis / Why: {finding.likely_cause}",
-        ]
-        if pivot:
-            lines.extend(["", f"Cross-Log Pivot: {pivot.why_summary}"])
-            if pivot.extracted_entities:
-                lines.append(f"Linked Entities: {', '.join(pivot.extracted_entities)}")
-        lines.extend(
-            [
-                "",
-                "Suggested next steps:",
-                *(f"  - {step}" for step in finding.next_steps),
-                "",
-                "Sample evidence:",
-                *(
-                    f"  [{ev.source_name}:{ev.line_number}] ({ev.timestamp}) {ev.excerpt}"
-                    for ev in finding.evidence
-                ),
-            ]
-        )
-        self.finding_detail.setPlainText("\n".join(lines))
-
-    def _pivot_selected_finding(self) -> None:
-        fid = self._selected_finding_id()
+    def _pivot_finding_id(self, fid: str) -> None:
         if not fid:
             return
         pivot = self.session.pivot_finding(fid)
         if pivot is None:
             self.statusBar().showMessage(
-                "This finding comes from the system snapshot (no individual log line to pivot)."
+                "This item comes from live system metrics (no individual log line to pivot)."
             )
             return
         self._display_pivot(pivot)
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentIndex(_TAB_STORY)
 
     def _display_pivot(self, pivot: PivotReport) -> None:
         self._current_pivot = pivot
@@ -613,56 +524,23 @@ class MainWindow(QMainWindow):
         if pivot:
             self._display_pivot(pivot)
 
-    def _jump_selected_node_to_log(self) -> None:
-        if self._selected_story_node is None:
-            return
-        node = self._selected_story_node
+    def _jump_to_log_line(self, source_id: str, line_number: int) -> None:
         try:
-            src, lines = self.session.read_chunk(
-                node.source_id, start_line=max(1, node.line_number - 15), count=40
-            )
+            src, lines = self.session.read_chunk(source_id, start_line=max(1, line_number - 15), count=40)
         except Exception as exc:  # noqa: BLE001
             self.show_error("Log Lookup Failed", str(exc), exc, "")
             return
-        rendered = [f"=== {src.name} (around line {node.line_number}) ==="]
+        rendered = [f"=== {src.name} (around line {line_number}) ==="]
         for num, text in lines:
-            prefix = ">>>" if num == node.line_number else "   "
+            prefix = ">>>" if num == line_number else "   "
             rendered.append(f"{prefix} {num:>6}: {text}")
         self.search_results.setPlainText("\n".join(rendered))
-        self.tabs.setCurrentIndex(4)
+        self.tabs.setCurrentIndex(_TAB_EXPLORER)
 
-    def _open_ai_general(self) -> None:
-        self.tabs.setCurrentIndex(5)
-        self.ai_panel.prompt_edit.setFocus()
-
-    def _ask_ai_selected_finding(self) -> None:
-        fid = self._selected_finding_id()
-        finding = next((f for f in self.session.findings if f.finding_id == fid), None)
-        if finding is None:
-            self._open_ai_general()
+    def _jump_selected_node_to_log(self) -> None:
+        if self._selected_story_node is None:
             return
-        prompt = (
-            f"Investigate finding {finding.finding_id} ({finding.rule_id}: {finding.title}). "
-            f"Call pivot_finding('{finding.finding_id}') first, inspect preceding events and cross-log entities, "
-            "and if live host inspection is enabled, check crash dumps, storage health, recent updates, and drivers "
-            "to determine WHY this occurred. Cite exact evidence and call save_rca."
-        )
-        self.ai_panel.focus_with_prompt(prompt)
-        self.tabs.setCurrentIndex(5)
-
-    def _ask_ai_story(self) -> None:
-        if self._current_pivot is None:
-            self._open_ai_general()
-            return
-        ev = self._current_pivot.pivot_event
-        prompt = (
-            f"Investigate the Story Graph around {ev.source_name}:{ev.line_number} ({ev.program}). "
-            f"Call pivot_event('{ev.source_id}', {ev.line_number}), trace why this event occurred across logs, "
-            "and use read-only live host inspection tools (if enabled) to verify hardware/driver/update causes. "
-            "Call save_rca with your conclusion."
-        )
-        self.ai_panel.focus_with_prompt(prompt)
-        self.tabs.setCurrentIndex(5)
+        self._jump_to_log_line(self._selected_story_node.source_id, self._selected_story_node.line_number)
 
     def _refresh_timeline_table(self) -> None:
         self.timeline_table.setSortingEnabled(False)
@@ -764,6 +642,7 @@ class MainWindow(QMainWindow):
         apply_theme(self._app, self._theme_name)
         self.story_graph.set_theme(self._theme_name)
         self._refresh_privilege_banner()
+        self.overview_pane.refresh()
 
     def _show_about(self) -> None:
         dialog = QDialog(self)

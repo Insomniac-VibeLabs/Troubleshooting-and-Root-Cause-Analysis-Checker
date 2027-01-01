@@ -90,3 +90,66 @@ def test_local_gguf_runner_reports_clear_error_when_missing(
     runner = agent_runner.LocalModelRunner()
     with pytest.raises(Exception, match="tarcac-llm"):
         runner.load_model(agent_runner.LocalModelSettings(model_file=str(tmp_path / "model.gguf")))
+
+
+def test_raw_ai_tools_expose_unmatched_raw_logs_with_redaction() -> None:
+    session = Session()
+    synth_token = "auth_" + "token=" + "SecretRawVal12345"
+    item = ingest_raw_text(
+        f"2026-12-31T10:00:00Z WARN custom-firmware: Unusual thermal rail wobble on sensor-B ({synth_token})\n"
+        "2026-12-31T10:00:05Z ERROR custom-firmware: Rail-B voltage dropped to 11.1V\n",
+        name="vendor-sensor.log",
+        origin="/home/bob/vendor-sensor.log",
+        kind="uploaded",
+    )
+    session.ingested[item.source.source_id] = item
+    session.recompute()
+    assert session.findings == []  # None of TARCAC's built-in rules matched this vendor log
+
+    tools = RcaTools(session)
+    raw_events = json.loads(tools.get_raw_events(severity="warning"))
+    assert raw_events["returned"] == 2
+    assert "voltage dropped to 11.1V" in raw_events["events"][1]["message"]
+    assert "SecretRawVal12345" not in json.dumps(raw_events)
+
+    raw_tails = json.loads(tools.get_raw_log_tails(lines_per_source=10))
+    assert raw_tails["source_count"] == 1
+    assert len(raw_tails["tails"][0]["tail"]) == 2
+    assert "SecretRawVal12345" not in json.dumps(raw_tails)
+
+    raw_ctx = json.loads(tools.build_raw_context())
+    assert len(raw_ctx["raw_warning_and_error_events"]) == 2
+    assert raw_ctx["rule_hints_non_exhaustive"] == []
+
+
+def test_human_summary_hides_technical_details_separately() -> None:
+    from tarcac.core.summary import build_finding_brief, build_overview_headline
+
+    empty = Session()
+    role, msg = build_overview_headline(empty)
+    assert role == "muted"
+    assert "Scan This System" in msg
+
+    session = Session()
+    item = ingest_raw_text(
+        "2026-12-31T10:00:00Z WARN stornvme: Reset to device, \\Device\\RaidPort0, was issued.\n"
+        "2026-12-31T10:00:25Z CRITICAL Kernel-Power: The system has rebooted without cleanly shutting down. BugcheckCode=0\n",
+        name="EventLog-System.xml",
+        origin="wevtutil:System",
+        kind="eventlog",
+    )
+    session.ingested[item.source.source_id] = item
+    session.recompute()
+
+    role2, msg2 = build_overview_headline(session)
+    assert role2 == "caution"
+    assert "critical" in msg2.lower()
+
+    finding = session.findings[0]
+    pivot = session.pivot_finding(finding.finding_id)
+    brief = build_finding_brief(finding, pivot)
+    assert brief.headline == finding.title
+    assert "Rule:" in brief.technical_details
+    assert "Rule:" not in brief.what_happened
+    assert brief.primary_source_id == item.source.source_id
+    assert brief.primary_line_number > 0

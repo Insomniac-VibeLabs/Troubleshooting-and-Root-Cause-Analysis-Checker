@@ -65,7 +65,9 @@ class _AiWorker(QThread):
 
 
 class AiPanel(QWidget):
-    """Interactive AI agent selector and root-cause investigation panel."""
+    """Interactive AI agent selector and root-cause investigation side pane."""
+
+    close_requested = Signal()
 
     def __init__(
         self,
@@ -83,13 +85,23 @@ class AiPanel(QWidget):
         self._worker: _AiWorker | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        title = QLabel("AI Root-Cause Investigator")
+        title.setProperty("role", "heading")
+        hdr_row.addWidget(title)
+        hdr_row.addStretch(1)
+        close_btn = QPushButton("Hide Pane")
+        close_btn.setProperty("role", "subtle")
+        close_btn.clicked.connect(self.close_requested.emit)
+        hdr_row.addWidget(close_btn)
+        layout.addLayout(hdr_row)
 
         note = QLabel(
-            "Choose your AI agent of choice: load a local .gguf model inside TARCAC (offline), connect to "
-            "Ollama / LM Studio / an HTTPS server, or share a redacted snapshot with external MCP agents "
-            "(Claude Code, Gemini CLI). Secrets and passwords are redacted automatically."
+            "Runs directly on your RAW collected logs (secrets redacted automatically) — use a local .gguf model, "
+            "Ollama / LM Studio, an HTTPS API, or external MCP (`tarcac agent`)."
         )
         note.setWordWrap(True)
         note.setProperty("role", "muted")
@@ -98,32 +110,48 @@ class AiPanel(QWidget):
 
         ask_row = QHBoxLayout()
         self.prompt_edit = QLineEdit(
-            "Investigate the collected logs and timeline. Identify the primary root cause vs downstream symptoms, "
-            "cite exact evidence lines, and call save_rca."
+            "Inspect the RAW logs and system state directly (don't rely only on TARCAC's rule hints). "
+            "Explain in plain English what happened, why it happened, what to do next, cite exact lines, and call save_rca."
         )
         ask_row.addWidget(self.prompt_edit, 1)
-        self.ask_btn = QPushButton("Run AI Investigation")
-        self.ask_btn.setProperty("role", "primary")
+        self.ask_btn = QPushButton("Run AI")
+        self.ask_btn.setProperty("role", "ai")
         self.ask_btn.clicked.connect(self._run_investigation)
         ask_row.addWidget(self.ask_btn)
         layout.addLayout(ask_row)
 
-        self.status_lbl = QLabel("Ready.")
+        self.status_lbl = QLabel("Ready. Pick a model and click Run AI.")
         self.status_lbl.setProperty("role", "muted")
+        self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
 
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setFont(mono(10))
         self.output.setPlaceholderText(
-            "AI investigation findings and saved Root Cause Analysis will appear here."
+            "Plain-English AI root-cause findings and cited raw log evidence will appear here."
         )
         layout.addWidget(self.output, 1)
+
+    def _build_mcp_row(self) -> QHBoxLayout:
+        ext_row = QHBoxLayout()
+        mcp_lbl = QLabel("External MCP (`tarcac agent`):")
+        mcp_lbl.setProperty("role", "muted")
+        self.share_mcp_btn = QPushButton("Share Redacted Session")
+        self.share_mcp_btn.clicked.connect(self._share_mcp)
+        self.clear_mcp_btn = QPushButton("Revoke")
+        self.clear_mcp_btn.clicked.connect(self._clear_mcp)
+        ext_row.addWidget(mcp_lbl)
+        ext_row.addWidget(self.share_mcp_btn)
+        ext_row.addWidget(self.clear_mcp_btn)
+        ext_row.addStretch(1)
+        return ext_row
 
     def _build_provider_card(self) -> QFrame:
         card = QFrame()
         card.setProperty("role", "card")
         card_layout = QVBoxLayout(card)
+        card_layout.setSpacing(6)
 
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Provider:"))
@@ -157,46 +185,46 @@ class AiPanel(QWidget):
         self.model_combo.setPlaceholderText("e.g. qwen2.5:14b or llama3.1")
         row2.addWidget(self.model_combo, 2)
 
-        self.refresh_btn = QPushButton("Refresh Models")
+        self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self._refresh_models)
         row2.addWidget(self.refresh_btn)
 
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("API key (saved in OS keyring)")
+        self.api_key_edit.setPlaceholderText("API key (OS keyring)")
         row2.addWidget(self.api_key_edit, 1)
 
-        self.allow_remote = QCheckBox("Allow remote HTTPS server")
+        self.allow_remote = QCheckBox("Allow HTTPS")
         row2.addWidget(self.allow_remote)
         card_layout.addLayout(row2)
 
-        mcp_row = QHBoxLayout()
-        self.allow_live_check = QCheckBox(
-            "Allow AI read-only live host inspection (crash dumps, disk health, recent updates, drivers, allowlisted logs — NEVER modifies configs)"
+        self.raw_data_check = QCheckBox("Feed RAW log events directly to AI (beyond TARCAC rules)")
+        self.raw_data_check.setToolTip(
+            "Give the AI direct access to raw collected log events and log tails, not just TARCAC's built-in rule guesses."
         )
-        mcp_row.addWidget(self.allow_live_check)
-        card_layout.addLayout(mcp_row)
+        self.raw_data_check.setChecked(True)
+        card_layout.addWidget(self.raw_data_check)
 
-        ext_row = QHBoxLayout()
-        mcp_lbl = QLabel("External MCP agent (`tarcac agent`):")
-        mcp_lbl.setProperty("role", "muted")
-        self.share_mcp_btn = QPushButton("Share Redacted Session to MCP")
-        self.share_mcp_btn.clicked.connect(self._share_mcp)
-        self.clear_mcp_btn = QPushButton("Revoke MCP Share")
-        self.clear_mcp_btn.clicked.connect(self._clear_mcp)
-        ext_row.addWidget(mcp_lbl)
-        ext_row.addWidget(self.share_mcp_btn)
-        ext_row.addWidget(self.clear_mcp_btn)
-        ext_row.addStretch(1)
-        card_layout.addLayout(ext_row)
+        self.allow_live_check = QCheckBox("Allow read-only live host inspection (never modifies configs)")
+        self.allow_live_check.setToolTip(
+            "Permits strictly read-only inspection of crash dumps, disk SMART health, recent updates, loaded drivers, network state, and allowlisted log files."
+        )
+        card_layout.addWidget(self.allow_live_check)
+        card_layout.addLayout(self._build_mcp_row())
         return card
 
     def focus_with_prompt(self, prompt: str) -> None:
-        """Pre-fill a targeted RCA prompt (e.g. from a BugCheck or Storage finding) and focus the input."""
+        """Pre-fill a targeted raw-data RCA prompt and focus the Run button."""
         self.prompt_edit.setText(prompt)
         self.prompt_edit.setFocus()
+        has_model = bool(self.model_combo.currentText().strip()) or (
+            self.mode_combo.currentText().startswith("Load local") and bool(self.address_edit.text().strip())
+        )
+        if has_model and (self._session.ingested or self._session.snapshot):
+            self._run_investigation()
+            return
         self.status_lbl.setText(
-            "Prompt loaded for this finding. Choose a model (or enable read-only live inspection) and click Run AI Investigation."
+            "Prompt loaded with RAW log access. Select or type a model above, then click Run AI."
         )
 
     def _on_mode_changed(self, text: str) -> None:
@@ -256,6 +284,7 @@ class AiPanel(QWidget):
         is_gguf = self.mode_combo.currentText().startswith("Load local")
         config: Any
         live_ok = self.allow_live_check.isChecked()
+        raw_ok = self.raw_data_check.isChecked()
         if is_gguf:
             self._gguf_settings.model_file = self.address_edit.text().strip()
             try:
@@ -268,6 +297,7 @@ class AiPanel(QWidget):
                 mode="gguf",
                 model="Local GGUF",
                 allow_live_inspection=live_ok,
+                include_raw_logs=raw_ok,
             )
         else:
             raw_key = self.api_key_edit.text().strip()
@@ -284,6 +314,7 @@ class AiPanel(QWidget):
                 api_key=raw_key,
                 allow_remote=self.allow_remote.isChecked(),
                 allow_live_inspection=live_ok,
+                include_raw_logs=raw_ok,
             )
 
         self.ask_btn.setEnabled(False)

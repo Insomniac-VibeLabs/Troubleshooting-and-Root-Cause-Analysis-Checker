@@ -109,7 +109,24 @@ QLabel { background: transparent; }
 QLabel[role="muted"] { color: $muted; }
 QLabel[role="title"] { font-size: 20px; font-weight: 600; }
 QLabel[role="heading"] { font-size: 14px; font-weight: 600; }
+QLabel[role="section"] { font-size: 12px; font-weight: 700; color: $accent; padding-top: 4px; }
 QLabel[role="number"] { font-size: 24px; font-weight: 700; }
+QLabel[role="badge_critical"] {
+    background: $danger_back; color: $danger; border: 1px solid $danger;
+    border-radius: 6px; padding: 3px 9px; font-weight: 700;
+}
+QLabel[role="badge_error"] {
+    background: $warning_back; color: $danger; border: 1px solid $danger;
+    border-radius: 6px; padding: 3px 9px; font-weight: 700;
+}
+QLabel[role="badge_warning"] {
+    background: $warning_back; color: $warning; border: 1px solid $warning;
+    border-radius: 6px; padding: 3px 9px; font-weight: 700;
+}
+QLabel[role="badge_ok"] {
+    background: $ok_back; color: $ok; border: 1px solid $ok;
+    border-radius: 6px; padding: 3px 9px; font-weight: 700;
+}
 QLabel[role="caution"] {
     background: $warning_back; color: $warning; padding: 10px 14px;
     border: 1px solid $warning; border-radius: 8px;
@@ -147,6 +164,11 @@ QPushButton {
     background: $raised; color: $text; border: 1px solid $line; border-radius: 7px; padding: 6px 14px;
 }
 QPushButton:hover { background: $hover; }
+QPushButton[role="subtle"] {
+    background: transparent; color: $muted; border: 1px dashed $line; border-radius: 6px; padding: 5px 10px;
+    text-align: left;
+}
+QPushButton[role="subtle"]:hover { color: $text; border-color: $accent; }
 QPushButton[role="primary"] {
     background: $accent; color: $on_accent; border-color: $accent; font-weight: 600;
 }
@@ -155,6 +177,7 @@ QPushButton[role="ai"] {
     background: $ai_accent; color: $on_ai; border-color: $ai_accent; font-weight: 700; padding: 6px 14px;
 }
 QPushButton[role="ai"]:hover { background: $ai_hover; }
+QPushButton[role="ai"]:checked { background: $ai_hover; border: 2px solid $text; }
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
     background: $surface; color: $text; border: 1px solid $line; border-radius: 6px; padding: 5px 8px;
 }

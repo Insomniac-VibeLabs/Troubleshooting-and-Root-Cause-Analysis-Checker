@@ -24,16 +24,19 @@ from tarcac.core.session import Session
 
 INSTRUCTIONS = (
     "You are assisting a user with Troubleshooting and Root Cause Analysis (TARCAC). "
-    "You have read-only access to collected system/application logs, deterministic low-hanging-fruit "
-    "findings, cross-log event pivots, Story Graphs, and (when explicitly enabled by the user) "
+    "You have direct read-only access to the RAW collected system/application logs (`get_raw_events`, "
+    "`get_raw_log_tails`, `search_logs`, `read_log_chunk`), cross-log event pivots, Story Graphs, "
+    "TARCAC's deterministic low-hanging-fruit rule hints, and (when explicitly enabled by the user) "
     "read-only live host inspection tools (crash dumps, storage health, recent updates, drivers/services, "
     "network state, and allowlisted log files). You can NEVER modify settings, configs, or system state. "
-    "Always distinguish confirmed root causes from downstream symptoms, cite exact source names and "
-    "line numbers, explain WHY a BugCheck/I/O/service error occurred, explicitly state what could not "
-    "be verified (including Access Gaps), and call save_rca once you have a clear hypothesis."
+    "Treat TARCAC's rule hints as starting clues only — ALWAYS inspect the raw log lines yourself to "
+    "verify or challenge them and catch issues rules did not flag. Lead your final answer with a concise, "
+    "plain-English explanation of WHAT happened and WHY, followed by concrete recommended actions, then "
+    "cite exact source names and line numbers as technical evidence, and call save_rca."
 )
 
 _MAX_OUTPUT_CHARS = 12_000
+_SEV_RANK = {"debug": 0, "info": 1, "warning": 2, "error": 3, "critical": 4}
 
 
 def _dump(payload: Any) -> str:
@@ -59,7 +62,7 @@ class RcaTools:
         self.allow_live_inspection = allow_live_inspection
 
     def get_overview(self) -> str:
-        """Return system snapshot, incident window, timezone correlation, counts, and top findings."""
+        """Return system snapshot, incident window, timezone correlation, counts, and rule hints."""
         return _dump(
             {
                 "counts": self._session.summary_counts(),
@@ -67,7 +70,17 @@ class RcaTools:
                 "timezone_correlation": self._session.timezone_summary(),
                 "live_inspection_enabled": self.allow_live_inspection,
                 "snapshot": self._session.snapshot.to_dict() if self._session.snapshot else None,
-                "top_findings": [
+                "sources": [
+                    {
+                        "source_id": s.source_id,
+                        "name": s.name,
+                        "kind": s.kind,
+                        "events": s.event_count,
+                        "errors": s.error_count,
+                    }
+                    for s in self._session.sources()[:20]
+                ],
+                "rule_hints_non_exhaustive": [
                     {
                         "finding_id": f.finding_id,
                         "rule_id": f.rule_id,
@@ -82,6 +95,93 @@ class RcaTools:
                 "access_gap_count": len(self._session.access_gaps),
             }
         )
+
+    def get_raw_events(self, severity: str = "warning", source_id: str = "", limit: int = 80) -> str:
+        """Return RAW normalized log events (independent of TARCAC rules) filtered by minimum severity."""
+        min_rank = _SEV_RANK.get(severity.strip().lower(), 0)
+        want_src = source_id.strip()
+        cap = max(1, min(limit, 150))
+        events = [
+            ev
+            for ev in self._session.all_events()
+            if ev.severity.rank >= min_rank and (not want_src or ev.source_id == want_src)
+        ]
+        selected = events[-cap:]
+        return _dump(
+            {
+                "total_matching_raw_events": len(events),
+                "returned": len(selected),
+                "events": [
+                    {
+                        "source_id": e.source_id,
+                        "source_name": e.source_name,
+                        "line": e.line_number,
+                        "timestamp": e.timestamp.isoformat() if e.timestamp else "",
+                        "severity": e.severity.value,
+                        "program": e.program,
+                        "event_id": e.event_id,
+                        "message": clean_text(e.message, 420),
+                    }
+                    for e in selected
+                ],
+            }
+        )
+
+    def get_raw_log_tails(self, lines_per_source: int = 30) -> str:
+        """Return raw redacted tail lines directly from every ingested log source."""
+        take = max(5, min(lines_per_source, 80))
+        tails: list[dict[str, Any]] = []
+        for item in list(self._session.ingested.values())[:12]:
+            total_lines = len(item.raw_lines)
+            start = max(0, total_lines - take)
+            tails.append(
+                {
+                    "source_id": item.source.source_id,
+                    "source_name": item.source.name,
+                    "kind": item.source.kind,
+                    "total_lines": total_lines,
+                    "tail": [
+                        {"line": start + idx + 1, "text": clean_text(line, 360)}
+                        for idx, line in enumerate(item.raw_lines[start:])
+                    ],
+                }
+            )
+        return _dump({"source_count": len(self._session.ingested), "tails": tails})
+
+    def build_raw_context(self) -> str:
+        """Build an initial AI context combining system snapshot, raw warning/error lines, and rule hints."""
+        raw_events = [ev for ev in self._session.all_events() if ev.severity.rank >= 2][-35:]
+        raw_block = [
+            f"[{e.source_name}:{e.line_number}] ({e.timestamp.isoformat() if e.timestamp else 'no-ts'}) "
+            f"{e.severity.value.upper()} {e.program}: {clean_text(e.message, 260)}"
+            for e in raw_events
+        ]
+        payload: dict[str, Any] = {
+            "counts": self._session.summary_counts(),
+            "incident_window": self._session.incident_window.describe(display_tz=self._session.source_tz),
+            "timezone_correlation": self._session.timezone_summary(),
+            "live_inspection_enabled": self.allow_live_inspection,
+            "snapshot": self._session.snapshot.to_dict() if self._session.snapshot else None,
+            "sources": [
+                {"source_id": s.source_id, "name": s.name, "events": s.event_count, "errors": s.error_count}
+                for s in self._session.sources()[:15]
+            ],
+            "raw_warning_and_error_events": raw_block,
+            "rule_hints_non_exhaustive": [
+                {
+                    "finding_id": f.finding_id,
+                    "severity": f.severity.value,
+                    "title": f.title,
+                    "occurrences": f.occurrences,
+                }
+                for f in self._session.findings[:10]
+            ],
+            "access_gap_count": len(self._session.access_gaps),
+        }
+        if not raw_block and self._session.ingested:
+            first_src = next(iter(self._session.ingested.values()))
+            payload["raw_sample_tail"] = [clean_text(line, 260) for line in first_src.raw_lines[-20:]]
+        return _dump(payload)
 
     def list_findings(self, severity: str = "") -> str:
         """List deterministic low-hanging-fruit findings, optionally filtered by severity."""
@@ -248,6 +348,8 @@ class RcaTools:
         """Return active tool methods (live inspection tools included only when opted in)."""
         base: list[Callable[..., str]] = [
             self.get_overview,
+            self.get_raw_events,
+            self.get_raw_log_tails,
             self.list_findings,
             self.get_finding,
             self.pivot_finding,
@@ -278,12 +380,37 @@ class RcaTools:
         schemas = [
             _schema(
                 "get_overview",
-                "Get system snapshot, incident window, timezone alignment, and top findings.",
+                "Get system snapshot, incident window, timezone alignment, sources, and non-exhaustive rule hints.",
                 {},
             ),
             _schema(
+                "get_raw_events",
+                "Get RAW log events directly (independent of TARCAC rules) filtered by minimum severity or source_id.",
+                {
+                    "severity": {
+                        "type": "string",
+                        "description": "Minimum severity: debug, info, warning, error, critical (default: warning)",
+                    },
+                    "source_id": {"type": "string", "description": "Optional specific source_id"},
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max events to return (default: 80, max: 150)",
+                    },
+                },
+            ),
+            _schema(
+                "get_raw_log_tails",
+                "Read raw redacted tail lines directly from every ingested OS/application log source.",
+                {
+                    "lines_per_source": {
+                        "type": "integer",
+                        "description": "Tail lines per source (default: 30)",
+                    }
+                },
+            ),
+            _schema(
                 "list_findings",
-                "List deterministic low-hanging-fruit findings.",
+                "List deterministic low-hanging-fruit rule hints.",
                 {"severity": {"type": "string", "description": "Optional filter: critical, error, warning"}},
             ),
             _schema(

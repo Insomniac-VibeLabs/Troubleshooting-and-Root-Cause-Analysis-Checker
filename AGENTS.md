@@ -64,15 +64,16 @@ DeepSource (`.deepsource.toml`) and SonarQube Cloud (`.sonarcloud.properties`) a
 | `src/tarcac/core/rules.py` | Provider-scoped deterministic offline rules + BugCheck/module/device/OOM field decoders + snapshot health checks |
 | `src/tarcac/core/correlate.py` | Cross-log UTC incident timeline clustering (trigger vs cascading symptoms) |
 | `src/tarcac/core/pivot.py` | Cross-log event pivoting, entity extraction, and causal Story Graph (nodes/edges + Mermaid export) |
+| `src/tarcac/core/summary.py` | Plain-English finding briefs and health headlines separating human-readable guidance from collapsible technical details |
 | `src/tarcac/core/session.py` | Session state, incident window & timezone alignment, log search/chunk reading, pivoting, Markdown/JSON export, and portable ZIP bundles |
-| `src/tarcac/agent/tools.py` | Bounded, redacted, read-only RCA & pivot tools for local LLMs and MCP agents |
+| `src/tarcac/agent/tools.py` | Bounded, redacted, read-only RAW log (`get_raw_events`, `get_raw_log_tails`), RCA & pivot tools for local LLMs and MCP agents |
 | `src/tarcac/agent/live_inspect.py` | Opt-in, strictly read-only, allowlisted live host inspection tools (crash dumps, storage health, recent updates, drivers/services, network, allowlisted logs) |
-| `src/tarcac/agent/local.py` | OpenAI-compatible client (Ollama, LM Studio, llama.cpp server, consented HTTPS) + multi-step RCA loop |
+| `src/tarcac/agent/local.py` | OpenAI-compatible client (Ollama, LM Studio, llama.cpp server, consented HTTPS) + multi-step raw-data-first RCA loop |
 | `src/tarcac/agent/runner.py` | Embedded `.gguf` loader using the native `tarcac-llm` library |
 | `src/tarcac/agent/server.py` | MCP stdio server (`tarcac agent`) reading only explicitly shared redacted sessions |
 | `src/tarcac/log.py` | In-memory diagnostic log, `Explained` error class, and `format_ai_bug_report` Markdown exporter |
 | `src/tarcac/credits.py` | Copyright (`Stephan Busch and Insomniac-VibeLabs`) and third-party open-source project credits shown in **About** |
-| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `theme.py`, `feedback.py`, `ai_panel.py`, `story_graph.py`, `window_bar.py`) |
+| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `overview_pane.py`, `theme.py`, `feedback.py`, `ai_panel.py`, `story_graph.py`, `window_bar.py`) |
 | `src/tarcac/cli.py` | Headless CLI (`scan`, `analyze`, `collect`, `agent`, `selftest`, `--start`/`--end`/`--source-tz`, `--diagnostic-log`) |
 | `llm/` | Pinned C++ `llama.cpp` wrapper (`tarcac_llm.cpp`) with no open network sockets |
 | `packaging/` | PyInstaller spec (`tarcac.spec`), icon generator, and Windows/Linux portable smoke tests |
