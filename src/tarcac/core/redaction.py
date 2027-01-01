@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+_REDACTED_KV = r"\1[REDACTED]"
+
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # PEM private key blocks
     (
@@ -53,19 +55,19 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Key=value or JSON-style secrets (split to keep regex complexity low)
     (
         re.compile(r'(?i)("?(?:password|passwd|pwd|secret)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'),
-        r"\1[REDACTED]",
+        _REDACTED_KV,
     ),
     (
         re.compile(
             r'(?i)("?(?:api[_-]?key|private[_-]?key|client[_-]?secret)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'
         ),
-        r"\1[REDACTED]",
+        _REDACTED_KV,
     ),
     (
         re.compile(
             r'(?i)("?(?:access[_-]?token|refresh[_-]?token|auth[_-]?token)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'
         ),
-        r"\1[REDACTED]",
+        _REDACTED_KV,
     ),
     # User home paths (Windows and POSIX)
     (

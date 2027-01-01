@@ -33,9 +33,15 @@ _BRACKET_LEVEL = re.compile(
     re.IGNORECASE,
 )
 _EVENT_ID_HINT = re.compile(r"\bEvent\s?ID(?:[:=#]\s*|\s+)(\d{1,6})\b", re.IGNORECASE)
-_CONTINUATION = re.compile(
-    r"^(?:\t+\S| {2,}\S| ?(?:Caused by:|Traceback \(most recent call last\):|\.\.\.\s+\d+\s+more|--- End of))"
+_INDENT_CONTINUATION = re.compile(r"^(?:\t+\S| {2,}\S)")
+_MARKER_CONTINUATION = re.compile(
+    r"^ ?(?:Caused by:|Traceback \(most recent call last\):|\.\.\.\s+\d+\s+more|--- End of)"
 )
+
+
+def _is_continuation(line: str) -> bool:
+    return bool(_INDENT_CONTINUATION.match(line) or _MARKER_CONTINUATION.match(line))
+
 
 _LEVEL_MAP: dict[str, Severity] = {
     "emerg": Severity.CRITICAL,
@@ -238,29 +244,32 @@ def parse_windows_xml(
     return events
 
 
+def _apply_xml_child(child: ET.Element, fields: dict[str, str], data_parts: list[str]) -> None:
+    tag = _strip_ns(child.tag)
+    if tag == "Provider" and (name := child.attrib.get("Name")):
+        fields["provider"] = name
+        return
+    if tag == "TimeCreated" and (sys_time := child.attrib.get("SystemTime")):
+        fields["ts_raw"] = sys_time
+        return
+    text = child.text.strip() if child.text else ""
+    if not text:
+        return
+    if tag in ("EventID", "Level"):
+        fields[tag] = text
+    elif tag in ("Data", "Message"):
+        key = child.attrib.get("Name", "")
+        data_parts.append(f"{key}={text}" if key else text)
+
+
 def _extract_xml_fields(
     elem: ET.Element, default_program: str
 ) -> tuple[str, str, str, str | None, list[str]]:
-    provider = default_program
-    event_id = ""
-    level = "4"
-    ts_raw: str | None = None
+    fields: dict[str, str] = {"provider": default_program, "EventID": "", "Level": "4", "ts_raw": ""}
     data_parts: list[str] = []
     for child in elem.iter():
-        tag = _strip_ns(child.tag)
-        text = child.text.strip() if child.text else ""
-        if tag == "Provider":
-            provider = child.attrib.get("Name") or provider
-        elif tag == "EventID" and text:
-            event_id = text
-        elif tag == "Level" and text:
-            level = text
-        elif tag == "TimeCreated":
-            ts_raw = child.attrib.get("SystemTime") or ts_raw
-        elif tag in ("Data", "Message") and text:
-            key = child.attrib.get("Name", "")
-            data_parts.append(f"{key}={text}" if key else text)
-    return provider, event_id, level, ts_raw, data_parts
+        _apply_xml_child(child, fields, data_parts)
+    return fields["provider"], fields["EventID"], fields["Level"], fields["ts_raw"] or None, data_parts
 
 
 def _xml_event_to_log_event(
@@ -378,7 +387,7 @@ def _ingest_line_into(
         if parsed_json is not None:
             events.append(parsed_json)
             return
-    if events and _CONTINUATION.match(raw_line):
+    if events and _is_continuation(raw_line):
         events[-1] = _merge_continuation(events[-1], raw_line)
         return
     events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz))
