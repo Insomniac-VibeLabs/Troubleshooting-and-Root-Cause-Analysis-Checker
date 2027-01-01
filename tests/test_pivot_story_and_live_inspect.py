@@ -164,7 +164,7 @@ def test_incident_window_filters_unrelated_events(tmp_path: Path) -> None:
     assert win.active is True
 
 
-def test_live_inspection_tools_security_and_opt_in(tmp_path: Path) -> None:
+def test_live_inspection_tools_security_and_opt_in(tmp_path: Path, monkeypatch: object) -> None:
     session = Session()
     # Disabled by default
     tools_off = RcaTools(session, allow_live_inspection=False)
@@ -183,12 +183,22 @@ def test_live_inspection_tools_security_and_opt_in(tmp_path: Path) -> None:
     # Invalid service name with shell metacharacters must be rejected
     bad_svc = json.loads(tools_on.dispatch("inspect_drivers_or_service", {"name": "nginx; id"}))
     assert "invalid" in bad_svc["error"].lower()
-    # Reading sensitive or non-allowlisted files must be rejected
-    secret_file = tmp_path / ".env"
-    secret_file.write_text("SECRET=1234", "utf-8")
+    # Reading sensitive or non-allowlisted files must be rejected on both Windows & Linux
+    allowed_dir = tmp_path / "allowed_logs"
+    allowed_dir.mkdir()
+    monkeypatch.setattr(live_inspect, "allowed_log_roots", lambda: (allowed_dir.resolve(),))  # type: ignore[attr-defined]
+
+    good_log = allowed_dir / "app.log"
+    good_log.write_text("2026-12-31T10:00:00Z ERROR ok\n", "utf-8")
+    good_res = live_inspect.read_allowed_log_file(str(good_log))
+    assert good_res["lines_returned"] == 1
+
+    secret_file = allowed_dir / ".env"
+    secret_file.write_text("KEY=1234", "utf-8")
     blocked = live_inspect.read_allowed_log_file(str(secret_file))
     assert "error" in blocked
-    outside = tmp_path / "random.log"
+
+    outside = tmp_path / "outside.log"
     outside.write_text("hello", "utf-8")
     blocked_root = live_inspect.read_allowed_log_file(str(outside))
     assert "allowlisted" in blocked_root["error"].lower()
