@@ -86,43 +86,55 @@ BUGCHECK_CODES: dict[int, tuple[str, str]] = {
     ),
 }
 
-_BUGCHECK_RE = re.compile(r"BugcheckCode\s*=\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+_BUGCHECK_RE = re.compile(r"BugcheckCode\s*=\s*(0x[0-9a-f]+|\d+)", re.IGNORECASE)
 _POWER_BTN_RE = re.compile(r"PowerButtonTimestamp\s*=\s*(\d+)", re.IGNORECASE)
 _SLEEP_RE = re.compile(r"SleepInProgress\s*=\s*(\d+|true|false)", re.IGNORECASE)
 _FAULT_APP_RE = re.compile(r"Faulting application name:\s*([^,;]+)", re.IGNORECASE)
 _FAULT_MOD_RE = re.compile(r"Faulting module name:\s*([^,;]+)", re.IGNORECASE)
-_DEVICE_RE = re.compile(r"(\\Device\\[A-Za-z0-9_\\]+|\b(?:nvme\d+n\d+(?:p\d+)?|sd[a-z]\d*|dm-\d+)\b)")
+_WIN_DEVICE_RE = re.compile(r"(\\Device\\[A-Za-z0-9_\\]+)")
+_LINUX_DEVICE_RE = re.compile(r"\b(nvme\d+n\d+(?:p\d+)?|sd[a-z]\d*|dm-\d+)\b")
 _OOM_PROC_RE = re.compile(r"Killed process\s+(\d+)\s+\(([^)]+)\)", re.IGNORECASE)
+
+
+def _decode_bugcheck(msg: str) -> str:
+    bc_match = _BUGCHECK_RE.search(msg)
+    if not bc_match:
+        return ""
+    raw_val = bc_match.group(1)
+    code = int(raw_val, 16) if raw_val.lower().startswith("0x") else int(raw_val)
+    name, meaning = BUGCHECK_CODES.get(
+        code,
+        (
+            f"STOP 0x{code:X}",
+            "Inspect the matching minidump or preceding driver/hardware events for this stop code.",
+        ),
+    )
+    extras: list[str] = []
+    pwr = _POWER_BTN_RE.search(msg)
+    if pwr and pwr.group(1) != "0":
+        extras.append("PowerButtonTimestamp is non-zero (user/chassis power button was pressed).")
+    slp = _SLEEP_RE.search(msg)
+    if slp and slp.group(1).lower() not in ("0", "false"):
+        extras.append(f"SleepInProgress={slp.group(1)} (crash occurred during sleep/hibernate transition).")
+    suffix = f" {' '.join(extras)}" if extras else ""
+    return f"Decoded {name} (0x{code:X}): {meaning}{suffix}"
+
+
+def _match_device(msg: str) -> str:
+    win_m = _WIN_DEVICE_RE.search(msg)
+    if win_m:
+        return win_m.group(1)
+    lin_m = _LINUX_DEVICE_RE.search(msg)
+    return lin_m.group(1) if lin_m else ""
 
 
 def decode_event_insight(event: LogEvent) -> str:
     """Decode structured error fields from an event into a concrete diagnostic explanation."""
     msg = event.message
-    bc_match = _BUGCHECK_RE.search(msg)
-    if bc_match:
-        raw_val = bc_match.group(1)
-        code = int(raw_val, 16) if raw_val.lower().startswith("0x") else int(raw_val)
-        name, meaning = BUGCHECK_CODES.get(
-            code,
-            (
-                f"STOP 0x{code:X}",
-                "Inspect the matching minidump or preceding driver/hardware events for this stop code.",
-            ),
-        )
-        extras: list[str] = []
-        pwr = _POWER_BTN_RE.search(msg)
-        if pwr and pwr.group(1) != "0":
-            extras.append("PowerButtonTimestamp is non-zero (user/chassis power button was pressed).")
-        slp = _SLEEP_RE.search(msg)
-        if slp and slp.group(1).lower() not in ("0", "false"):
-            extras.append(
-                f"SleepInProgress={slp.group(1)} (crash occurred during sleep/hibernate transition)."
-            )
-        suffix = f" {' '.join(extras)}" if extras else ""
-        return f"Decoded {name} (0x{code:X}): {meaning}{suffix}"
+    if bc := _decode_bugcheck(msg):
+        return bc
 
-    oom = _OOM_PROC_RE.search(msg)
-    if oom:
+    if oom := _OOM_PROC_RE.search(msg):
         return f"Linux OOM killer terminated process '{oom.group(2)}' (PID {oom.group(1)}) due to memory exhaustion."
 
     app_m = _FAULT_APP_RE.search(msg)
@@ -132,9 +144,10 @@ def decode_event_insight(event: LogEvent) -> str:
         mod = mod_m.group(1).strip() if mod_m else "unknown module"
         return f"Application '{app}' crashed inside module '{mod}' — inspect version/updates for '{mod}'."
 
-    dev_m = _DEVICE_RE.search(msg)
-    if dev_m:
-        return f"Storage/device error specifically targeting '{dev_m.group(1)}' — check health and cabling for that device."
+    if dev := _match_device(msg):
+        return (
+            f"Storage/device error specifically targeting '{dev}' — check health and cabling for that device."
+        )
 
     return ""
 
@@ -153,6 +166,7 @@ class Rule:
     event_ids: frozenset[str] = frozenset()
     providers: tuple[str, ...] = ()  # If non-empty, event_ids ONLY match these Event Providers
     min_severity: Severity = Severity.INFO
+    extra_patterns: tuple[re.Pattern[str], ...] = ()
 
 
 RULES: tuple[Rule, ...] = (
@@ -178,7 +192,7 @@ RULES: tuple[Rule, ...] = (
         title="Disk space or inode exhaustion (ENOSPC)",
         severity=Severity.CRITICAL,
         pattern=re.compile(
-            r"No space left on device|\bENOSPC\b|There is not enough space on the disk|disk is full|out of disk space|cannot write.*space",
+            r"No space left on device|\bENOSPC\b|There is not enough space on the disk|disk is full|out of disk space|cannot write[^;\n]{0,40}space",
             re.IGNORECASE,
         ),
         likely_cause="A target filesystem, temp directory, or log partition ran out of free blocks or inodes.",
@@ -211,8 +225,18 @@ RULES: tuple[Rule, ...] = (
         title="Storage I/O, filesystem corruption, or bad sector error",
         severity=Severity.CRITICAL,
         pattern=re.compile(
-            r"I/O error, dev|EXT4-fs error|XFS .*error|BTRFS error|blk_update_request|nvme\d+.*reset|has a bad block|NTFS.*corrupt|The device.*is not ready|Read-only file system|SMART.*fail|Reset to device.*was issued|The IO operation at logical block address.*was retried",
+            r"I/O error, dev|EXT4-fs error|BTRFS error|blk_update_request|has a bad block|Read-only file system",
             re.IGNORECASE,
+        ),
+        extra_patterns=(
+            re.compile(
+                r"XFS [^;\n]{0,40}error|nvme\d+[^;\n]{0,40}reset|NTFS[^;\n]{0,40}corrupt|SMART[^;\n]{0,40}fail",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"The device[^;\n]{0,60}is not ready|Reset to device[^;\n]{0,60}was issued|logical block address[^;\n]{0,60}was retried",
+                re.IGNORECASE,
+            ),
         ),
         event_ids=frozenset({"7", "51", "55", "129", "153"}),
         providers=(
@@ -259,7 +283,7 @@ RULES: tuple[Rule, ...] = (
         title="Open file descriptor or handle limit reached",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"Too many open files|\bEMFILE\b|\bENFILE\b|handle limit|cannot allocate.*file descriptor",
+            r"Too many open files|\bEMFILE\b|\bENFILE\b|handle limit|cannot allocate[^;\n]{0,40}file descriptor",
             re.IGNORECASE,
         ),
         likely_cause="A service leaked file/socket handles or hit its configured `nofile` / `ulimit` cap.",
@@ -274,7 +298,7 @@ RULES: tuple[Rule, ...] = (
         title="Network port already in use or socket bind failure",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"Address already in use|\bEADDRINUSE\b|Only one usage of each socket address|bind\(\) to .* failed|failed to bind",
+            r"Address already in use|\bEADDRINUSE\b|Only one usage of each socket address|bind\(\) to [^;\n]{0,60} failed|failed to bind",
             re.IGNORECASE,
         ),
         likely_cause="Another process or a stale instance is already bound to the requested port/address.",
@@ -308,8 +332,14 @@ RULES: tuple[Rule, ...] = (
         title="Application crash, segmentation fault, or unhandled fatal exception",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"Faulting application name:|segfault at|SIGSEGV|SIGABRT|Segmentation fault|core dumped|Application: .*\.exe.*Framework Version|Unhandled exception|FATAL ERROR:.*heap|panic: runtime error",
+            r"Faulting application name:|segfault at|SIGSEGV|SIGABRT|Segmentation fault|core dumped|Unhandled exception|panic: runtime error",
             re.IGNORECASE,
+        ),
+        extra_patterns=(
+            re.compile(
+                r"Application: [^;\n]{1,60}\.exe[^;\n]{0,40}Framework Version|FATAL ERROR:[^;\n]{0,60}heap",
+                re.IGNORECASE,
+            ),
         ),
         event_ids=frozenset({"1000", "1002", "1026"}),
         providers=("application error", "application hang", ".net runtime"),
@@ -342,8 +372,11 @@ RULES: tuple[Rule, ...] = (
         title="OS update or package manager failure",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"dpkg was interrupted|Unmet dependencies|E: Sub-process /usr/bin/dpkg returned an error|CBS_E_|0x800f08|0x80070005.*Update|Installation Failure: Windows failed to install|rpm.*transaction failed",
+            r"dpkg was interrupted|Unmet dependencies|E: Sub-process /usr/bin/dpkg returned an error|CBS_E_|0x800f08|Installation Failure: Windows failed to install",
             re.IGNORECASE,
+        ),
+        extra_patterns=(
+            re.compile(r"0x80070005[^;\n]{0,40}Update|rpm[^;\n]{0,40}transaction failed", re.IGNORECASE),
         ),
         event_ids=frozenset({"20", "25"}),
         providers=("windowsupdateclient", "cbs", "servicing"),
@@ -361,8 +394,11 @@ RULES: tuple[Rule, ...] = (
         title="DNS name resolution failure",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"Temporary failure in name resolution|Name or service not known|ENOTFOUND|getaddrinfo.*failed|No such host is known|NXDOMAIN|SERVFAIL|DNS.*timed out",
+            r"Temporary failure in name resolution|Name or service not known|ENOTFOUND|No such host is known|NXDOMAIN|SERVFAIL",
             re.IGNORECASE,
+        ),
+        extra_patterns=(
+            re.compile(r"getaddrinfo[^;\n]{0,40}failed|DNS[^;\n]{0,40}timed out", re.IGNORECASE),
         ),
         event_ids=frozenset({"1014"}),
         providers=("dns client", "dns-client"),
@@ -379,7 +415,7 @@ RULES: tuple[Rule, ...] = (
         title="TLS/SSL handshake or certificate verification error",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"CERTIFICATE_VERIFY_FAILED|certificate has expired|x509: certificate|SSL_ERROR_|TLS handshake (?:error|failed|timeout)|Schannel.*fatal alert|unable to get local issuer certificate",
+            r"CERTIFICATE_VERIFY_FAILED|certificate has expired|x509: certificate|SSL_ERROR_|TLS handshake (?:error|failed|timeout)|Schannel[^;\n]{0,40}fatal alert|unable to get local issuer certificate",
             re.IGNORECASE,
         ),
         event_ids=frozenset({"36871", "36874", "36887", "36888"}),
@@ -428,8 +464,11 @@ RULES: tuple[Rule, ...] = (
         title="Authentication or credential failure",
         severity=Severity.WARNING,
         pattern=re.compile(
-            r"authentication failure|Failed password for|Invalid credentials|An account failed to log on|HTTP[/\s].*\b40[13]\b|token (?:expired|invalid)|Kerberos.*KRB_AP_ERR",
+            r"authentication failure|Failed password for|Invalid credentials|An account failed to log on|token (?:expired|invalid)",
             re.IGNORECASE,
+        ),
+        extra_patterns=(
+            re.compile(r"HTTP[/\s][^;\n]{0,20}\b40[13]\b|Kerberos[^;\n]{0,40}KRB_AP_ERR", re.IGNORECASE),
         ),
         event_ids=frozenset({"4625"}),
         providers=("security-auditing", "security"),
@@ -446,9 +485,10 @@ RULES: tuple[Rule, ...] = (
         title="Database connection, lock/deadlock, or corruption error",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"deadlock detected|database is locked|sqlite3\.OperationalError|FATAL:\s+too many connections|could not connect to server.*(?:5432|3306)|ORA-\d{5}|SQLSTATE\[|database disk image is malformed",
+            r"deadlock detected|database is locked|sqlite3\.OperationalError|FATAL:\s+too many connections|ORA-\d{5}|SQLSTATE\[|database disk image is malformed",
             re.IGNORECASE,
         ),
+        extra_patterns=(re.compile(r"could not connect to server[^;\n]{0,60}(?:5432|3306)", re.IGNORECASE),),
         likely_cause="Database pool exhaustion, lock contention, unreachable DB server, or corrupt local DB file.",
         next_steps=(
             "Check database service health, connection pool limits, and disk space on the DB volume.",
@@ -511,7 +551,9 @@ def _provider_matches(rule: Rule, program: str) -> bool:
 def _event_matches(rule: Rule, event: LogEvent) -> bool:
     if rule.event_ids and event.event_id in rule.event_ids:
         return bool(_provider_matches(rule, event.program) and event.severity.rank >= rule.min_severity.rank)
-    return bool(rule.pattern.search(event.message))
+    if rule.pattern.search(event.message):
+        return True
+    return any(pat.search(event.message) for pat in rule.extra_patterns)
 
 
 def _format_ts(event: LogEvent) -> str:
@@ -615,6 +657,46 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
     return findings
 
 
+def _build_finding(idx: int, rule: Rule, matched_events: list[LogEvent]) -> Finding:
+    dated = [e for e in matched_events if e.timestamp is not None]
+    dated.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
+    first_seen = _format_ts(dated[0]) if dated else "unknown"
+    last_seen = _format_ts(dated[-1]) if dated else "unknown"
+    sources = tuple(dict.fromkeys(e.source_name for e in matched_events))
+    insights = list(dict.fromkeys(i for e in matched_events[:10] if (i := decode_event_insight(e))))
+    likely_cause = insights[0] if insights else rule.likely_cause
+    summary = (
+        f"Matched {len(matched_events)} event(s) across {len(sources)} source(s): {', '.join(sources[:4])}."
+    )
+    if len(insights) > 1:
+        summary += f" Also decoded: {insights[1]}"
+    evidence = tuple(
+        EvidenceRef(
+            source_id=e.source_id,
+            source_name=e.source_name,
+            line_number=e.line_number,
+            timestamp=_format_ts(e),
+            excerpt=clean_text(e.message, 320),
+        )
+        for e in matched_events[:8]
+    )
+    return Finding(
+        finding_id=f"F-{idx:03d}",
+        rule_id=rule.rule_id,
+        category=rule.category,
+        title=rule.title,
+        severity=rule.severity,
+        summary=summary,
+        likely_cause=likely_cause,
+        next_steps=rule.next_steps,
+        occurrences=len(matched_events),
+        first_seen=first_seen,
+        last_seen=last_seen,
+        affected_sources=sources,
+        evidence=evidence,
+    )
+
+
 def evaluate_rules(
     events: list[LogEvent],
     snapshot: SystemSnapshot | None = None,
@@ -630,44 +712,7 @@ def evaluate_rules(
 
     findings = _snapshot_findings(snapshot)
     for idx, (rule_id, matched_events) in enumerate(matches.items(), start=1):
-        rule = rule_by_id[rule_id]
-        dated = [e for e in matched_events if e.timestamp is not None]
-        dated.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
-        first_seen = _format_ts(dated[0]) if dated else "unknown"
-        last_seen = _format_ts(dated[-1]) if dated else "unknown"
-        sources = tuple(dict.fromkeys(e.source_name for e in matched_events))
-        insights = list(dict.fromkeys(i for e in matched_events[:10] if (i := decode_event_insight(e))))
-        likely_cause = insights[0] if insights else rule.likely_cause
-        summary = f"Matched {len(matched_events)} event(s) across {len(sources)} source(s): {', '.join(sources[:4])}."
-        if len(insights) > 1:
-            summary += f" Also decoded: {insights[1]}"
-        evidence = tuple(
-            EvidenceRef(
-                source_id=e.source_id,
-                source_name=e.source_name,
-                line_number=e.line_number,
-                timestamp=_format_ts(e),
-                excerpt=clean_text(e.message, 320),
-            )
-            for e in matched_events[:8]
-        )
-        findings.append(
-            Finding(
-                finding_id=f"F-{idx:03d}",
-                rule_id=rule.rule_id,
-                category=rule.category,
-                title=rule.title,
-                severity=rule.severity,
-                summary=summary,
-                likely_cause=likely_cause,
-                next_steps=rule.next_steps,
-                occurrences=len(matched_events),
-                first_seen=first_seen,
-                last_seen=last_seen,
-                affected_sources=sources,
-                evidence=evidence,
-            )
-        )
+        findings.append(_build_finding(idx, rule_by_id[rule_id], matched_events))
 
     findings.sort(key=lambda f: (-f.severity.rank, -f.occurrences, f.rule_id))
     return findings

@@ -13,6 +13,7 @@ All notable changes to **TARCAC (Troubleshooting and Root Cause Analysis Checker
 
 ### Fixed
 - **Provider-scoped Windows Event ID rules & field decoders** (`core/rules.py`): scoped Event IDs (such as `55`, `41`, `1001`, `6008`, `18`, `19`) to their real Windows Event Providers so benign `Kernel-Processor-Power` Event 55 no longer triggers `SYS-DISK-IO`, and decoded Windows BugCheck Stop Codes (including `BugcheckCode=0` vs specific driver/hardware stop codes), faulting modules, OOM victims, and storage device paths directly into findings.
+- **SonarQube Cloud static analysis cleanup**: eliminated regex backtracking/complexity and case-duplicate character classes in `core/rules.py` and `core/pivot.py`, reduced cognitive complexity in pivoting/story-graph/rule evaluation, added `@functools.total_ordering` with `__eq__`/`__hash__ = None` to `NumericTableItem`, extracted `_DEFAULT_WIN_ROOT` constant in `agent/live_inspect.py`, and simplified `Session.set_source_timezone()` with a dict comprehension.
 
 ## 0.1.0 - 2026-12-31
 

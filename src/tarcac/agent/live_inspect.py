@@ -49,6 +49,7 @@ _BLOCKED_NAMES = (
     "keystore",
 )
 _CMD_TIMEOUT = 15
+_DEFAULT_WIN_ROOT = r"C:\Windows"
 
 
 def _run_ro(cmd: list[str], timeout: int = _CMD_TIMEOUT) -> tuple[int, str]:
@@ -63,9 +64,10 @@ def _run_ro(cmd: list[str], timeout: int = _CMD_TIMEOUT) -> tuple[int, str]:
 def allowed_log_roots() -> tuple[Path, ...]:
     """Return the fixed read-only directories where AI is permitted to inspect log files."""
     if sys.platform == "win32":
+        win_root = Path(os.environ.get("SYSTEMROOT", _DEFAULT_WIN_ROOT))
         raw = [
-            Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "Logs",
-            Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "Panther",
+            win_root / "Logs",
+            win_root / "Panther",
             Path(os.environ.get("PROGRAMDATA", "")),
             Path(os.environ.get("LOCALAPPDATA", "")),
             Path(os.environ.get("APPDATA", "")),
@@ -91,7 +93,7 @@ def allowed_log_roots() -> tuple[Path, ...]:
 def _inspect_windows_dumps() -> tuple[list[dict[str, Any]], list[str]]:
     dumps: list[dict[str, Any]] = []
     notes: list[str] = []
-    sysroot = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    sysroot = Path(os.environ.get("SYSTEMROOT", _DEFAULT_WIN_ROOT))
     for target in (sysroot / "Minidump", sysroot / "LiveKernelReports"):
         if not target.is_dir():
             continue

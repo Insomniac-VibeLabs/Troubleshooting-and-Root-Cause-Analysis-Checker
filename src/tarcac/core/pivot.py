@@ -22,13 +22,12 @@ from tarcac.core.models import Finding, LogEvent, Severity, clean_text
 from tarcac.core.rules import decode_event_insight
 
 _ENTITY_RE = re.compile(
-    r"\b([A-Za-z0-9_-]{3,40}\.(?:sys|dll|exe|service|so|conf|yaml|json)|"
-    r"nvme\d+n\d+(?:p\d+)?|Harddisk\d+|Volume\d+|"
-    r"[A-Za-z0-9_-]{3,32}\.service)\b",
+    r"\b([a-z0-9_-]{3,40}\.(?:sys|dll|exe|service|so|conf|yaml|json)|"
+    r"nvme\d+n\d+(?:p\d+)?|Harddisk\d+|Volume\d+)\b",
     re.IGNORECASE,
 )
 _PROC_NAME_RE = re.compile(
-    r"(?:Faulting application name|Faulting module name|service|process|unit)\s*[:=]?\s*['\"]?([A-Za-z0-9_.\-]{3,48})['\"]?",
+    r"(?:Faulting application name|Faulting module name|service|process|unit)(?:[:=]\s*|\s+)['\"]?([a-z0-9_.-]{3,48})['\"]?",
     re.IGNORECASE,
 )
 _STOP_ENTITIES = frozenset(
@@ -198,6 +197,54 @@ def _synthesize_why(
     return " ".join(parts)
 
 
+def _collect_temporal_neighbors(
+    all_events: list[LogEvent],
+    pivot: LogEvent,
+    before_seconds: int,
+    after_seconds: int,
+) -> tuple[list[LogEvent], list[LogEvent]]:
+    if pivot.timestamp is None:
+        return [], []
+    preceding: list[LogEvent] = []
+    following: list[LogEvent] = []
+    win_start = pivot.timestamp - timedelta(seconds=before_seconds)
+    win_end = pivot.timestamp + timedelta(seconds=after_seconds)
+    for ev in all_events:
+        if _same_event(ev, pivot) or ev.timestamp is None or ev.severity.rank < Severity.WARNING.rank:
+            continue
+        if win_start <= ev.timestamp < pivot.timestamp:
+            preceding.append(ev)
+        elif pivot.timestamp < ev.timestamp <= win_end:
+            following.append(ev)
+    preceding.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
+    following.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
+    return preceding, following
+
+
+def _collect_entity_matches(
+    all_events: list[LogEvent],
+    pivot: LogEvent,
+    entities: tuple[str, ...],
+) -> list[LogEvent]:
+    lower_entities = [ent.lower() for ent in entities]
+    if not lower_entities:
+        return []
+    matches: list[LogEvent] = []
+    for ev in all_events:
+        if (
+            _same_event(ev, pivot)
+            or ev.source_id == pivot.source_id
+            or ev.severity.rank < Severity.WARNING.rank
+        ):
+            continue
+        haystack = f"{ev.program} {ev.message}".lower()
+        if any(ent in haystack for ent in lower_entities):
+            matches.append(ev)
+            if len(matches) >= 8:
+                break
+    return matches
+
+
 def pivot_around_event(
     all_events: list[LogEvent],
     pivot: LogEvent,
@@ -208,36 +255,8 @@ def pivot_around_event(
     """Pivot across all ingested logs around ``pivot`` and construct a causal Story Graph."""
     entities = extract_entities(pivot)
     decoded = decode_event_insight(pivot)
-    preceding: list[LogEvent] = []
-    following: list[LogEvent] = []
-    entity_matches: list[LogEvent] = []
-
-    if pivot.timestamp is not None:
-        win_start = pivot.timestamp - timedelta(seconds=before_seconds)
-        win_end = pivot.timestamp + timedelta(seconds=after_seconds)
-        for ev in all_events:
-            if _same_event(ev, pivot) or ev.timestamp is None:
-                continue
-            if ev.severity.rank >= Severity.WARNING.rank and win_start <= ev.timestamp < pivot.timestamp:
-                preceding.append(ev)
-            elif ev.severity.rank >= Severity.WARNING.rank and pivot.timestamp < ev.timestamp <= win_end:
-                following.append(ev)
-
-    preceding.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
-    following.sort(key=lambda e: e.timestamp or 0)  # type: ignore[arg-type,return-value]
-
-    lower_entities = [ent.lower() for ent in entities]
-    if lower_entities:
-        for ev in all_events:
-            if _same_event(ev, pivot) or ev.source_id == pivot.source_id:
-                continue
-            if ev.severity.rank < Severity.WARNING.rank:
-                continue
-            haystack = f"{ev.program} {ev.message}".lower()
-            if any(ent in haystack for ent in lower_entities):
-                entity_matches.append(ev)
-                if len(entity_matches) >= 8:
-                    break
+    preceding, following = _collect_temporal_neighbors(all_events, pivot, before_seconds, after_seconds)
+    entity_matches = _collect_entity_matches(all_events, pivot, entities)
 
     nodes, edges = _build_story_graph(pivot, preceding[-4:], following[:4], entity_matches[:3], entities)
     why = _synthesize_why(
@@ -261,6 +280,60 @@ def pivot_around_event(
     )
 
 
+@dataclass
+class _GraphAcc:
+    seen_keys: set[tuple[str, int]]
+    nodes: list[StoryNode]
+    edges: list[StoryEdge]
+
+
+def _add_preceding_nodes(preceding: list[LogEvent], acc: _GraphAcc) -> str:
+    prev_id = ""
+    for idx, ev in enumerate(preceding, start=1):
+        key = (ev.source_id, ev.line_number)
+        if key in acc.seen_keys:
+            continue
+        acc.seen_keys.add(key)
+        nid = f"P{idx}"
+        role = "trigger" if idx == 1 else "preceding"
+        acc.nodes.append(_make_node(nid, role, ev))
+        if prev_id:
+            acc.edges.append(StoryEdge(prev_id, nid, "preceded_by", _delta_label(preceding[idx - 2], ev)))
+        prev_id = nid
+    return prev_id
+
+
+def _add_cascade_nodes(pivot: LogEvent, pivot_id: str, following: list[LogEvent], acc: _GraphAcc) -> None:
+    last_cascade_id = pivot_id
+    for idx, ev in enumerate(following, start=1):
+        key = (ev.source_id, ev.line_number)
+        if key in acc.seen_keys:
+            continue
+        acc.seen_keys.add(key)
+        nid = f"C{idx}"
+        acc.nodes.append(_make_node(nid, "cascade", ev))
+        prev_ev = pivot if idx == 1 else following[idx - 2]
+        acc.edges.append(StoryEdge(last_cascade_id, nid, "cascade", _delta_label(prev_ev, ev)))
+        last_cascade_id = nid
+
+
+def _add_entity_nodes(
+    pivot_id: str,
+    entity_matches: list[LogEvent],
+    entities: tuple[str, ...],
+    acc: _GraphAcc,
+) -> None:
+    shared_lbl = f"shared: {entities[0]}" if entities else "related log"
+    for idx, ev in enumerate(entity_matches, start=1):
+        key = (ev.source_id, ev.line_number)
+        if key in acc.seen_keys:
+            continue
+        acc.seen_keys.add(key)
+        nid = f"E{idx}"
+        acc.nodes.append(_make_node(nid, "entity_link", ev))
+        acc.edges.append(StoryEdge(nid, pivot_id, "shared_entity", shared_lbl))
+
+
 def _build_story_graph(
     pivot: LogEvent,
     preceding: list[LogEvent],
@@ -268,51 +341,18 @@ def _build_story_graph(
     entity_matches: list[LogEvent],
     entities: tuple[str, ...],
 ) -> tuple[list[StoryNode], list[StoryEdge]]:
-    nodes: list[StoryNode] = []
-    edges: list[StoryEdge] = []
-    seen_keys: set[tuple[str, int]] = {(pivot.source_id, pivot.line_number)}
+    acc = _GraphAcc(seen_keys={(pivot.source_id, pivot.line_number)}, nodes=[], edges=[])
 
-    prev_id = ""
-    for idx, ev in enumerate(preceding, start=1):
-        key = (ev.source_id, ev.line_number)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        nid = f"P{idx}"
-        role = "trigger" if idx == 1 else "preceding"
-        nodes.append(_make_node(nid, role, ev))
-        if prev_id:
-            edges.append(StoryEdge(prev_id, nid, "preceded_by", _delta_label(preceding[idx - 2], ev)))
-        prev_id = nid
+    prev_id = _add_preceding_nodes(preceding, acc)
 
     pivot_id = "PIVOT"
-    nodes.append(_make_node(pivot_id, "pivot", pivot))
+    acc.nodes.append(_make_node(pivot_id, "pivot", pivot))
     if prev_id:
-        edges.append(StoryEdge(prev_id, pivot_id, "triggered", _delta_label(preceding[-1], pivot)))
+        acc.edges.append(StoryEdge(prev_id, pivot_id, "triggered", _delta_label(preceding[-1], pivot)))
 
-    last_cascade_id = pivot_id
-    for idx, ev in enumerate(following, start=1):
-        key = (ev.source_id, ev.line_number)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        nid = f"C{idx}"
-        nodes.append(_make_node(nid, "cascade", ev))
-        prev_ev = pivot if idx == 1 else following[idx - 2]
-        edges.append(StoryEdge(last_cascade_id, nid, "cascade", _delta_label(prev_ev, ev)))
-        last_cascade_id = nid
-
-    shared_lbl = f"shared: {entities[0]}" if entities else "related log"
-    for idx, ev in enumerate(entity_matches, start=1):
-        key = (ev.source_id, ev.line_number)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        nid = f"E{idx}"
-        nodes.append(_make_node(nid, "entity_link", ev))
-        edges.append(StoryEdge(nid, pivot_id, "shared_entity", shared_lbl))
-
-    return nodes, edges
+    _add_cascade_nodes(pivot, pivot_id, following, acc)
+    _add_entity_nodes(pivot_id, entity_matches, entities, acc)
+    return acc.nodes, acc.edges
 
 
 def pivot_for_finding(all_events: list[LogEvent], finding: Finding) -> PivotReport | None:

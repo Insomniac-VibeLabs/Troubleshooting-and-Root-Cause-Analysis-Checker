@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from datetime import datetime
 
@@ -48,12 +49,20 @@ TIMEZONE_CHOICES = (
 )
 
 
+@functools.total_ordering
 class NumericTableItem(QTableWidgetItem):
     """QTableWidgetItem that sorts numerically instead of lexicographically."""
 
     def __init__(self, value: int):
         super().__init__(str(value))
         self._num = value
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, NumericTableItem):
+            return self._num == other._num
+        return NotImplemented
 
     def __lt__(self, other: QTableWidgetItem) -> bool:
         if isinstance(other, NumericTableItem):

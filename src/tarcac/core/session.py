@@ -109,8 +109,7 @@ class Session:
     def set_source_timezone(self, tz: tzinfo) -> None:
         """Re-interpret naive (local-time) logs with ``tz`` so they align with UTC/Zulu logs."""
         self.source_tz = tz
-        for sid, item in list(self.ingested.items()):
-            self.ingested[sid] = reparse_ingested(item, tz)
+        self.ingested = {sid: reparse_ingested(item, tz) for sid, item in self.ingested.items()}
         log.note("session", f"Re-correlated naive log timestamps using {local_offset_label(tz)}")
         self.recompute()
 
