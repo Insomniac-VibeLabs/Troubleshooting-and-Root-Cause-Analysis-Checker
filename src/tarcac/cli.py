@@ -33,9 +33,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"TARCAC {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    time_opts = argparse.ArgumentParser(add_help=False)
+    time_opts.add_argument("--start", default="", help="Incident start timestamp (e.g. '2026-12-31 15:30').")
+    time_opts.add_argument("--end", default="", help="Incident resolved timestamp (blank = ongoing).")
+    time_opts.add_argument("--padding", type=int, default=15, help="Context buffer in minutes (default: 15).")
+    time_opts.add_argument(
+        "--source-tz",
+        default="local",
+        help="Timezone for naive local logs ('local', 'UTC', or '+HH:MM'/'-HH:MM').",
+    )
+
     scan_p = sub.add_parser(
         "scan",
-        parents=[parent],
+        parents=[parent, time_opts],
         help="Scan this system (read-only, least privilege) and report findings.",
     )
     scan_p.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default: 24).")
@@ -45,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     analyze_p = sub.add_parser(
         "analyze",
-        parents=[parent],
+        parents=[parent, time_opts],
         help="Analyze uploaded log files, folders, or ZIP/tar archives offline.",
     )
     analyze_p.add_argument("paths", nargs="+", type=Path, help="Files, folders, or archives to analyze.")
@@ -123,6 +133,20 @@ def _run_selftest() -> int:
     return 0
 
 
+def _apply_time_args(session: Session, args: argparse.Namespace) -> None:
+    from tarcac.core.time_utils import IncidentWindow, parse_timezone_spec, parse_user_timestamp
+
+    tz = parse_timezone_spec(getattr(args, "source_tz", "local"))
+    if getattr(args, "source_tz", "local") != "local":
+        session.set_source_timezone(tz)
+    start_dt = parse_user_timestamp(getattr(args, "start", ""), default_tz=tz)
+    end_dt = parse_user_timestamp(getattr(args, "end", ""), default_tz=tz)
+    if start_dt or end_dt:
+        session.set_incident_window(
+            IncidentWindow(start_utc=start_dt, end_utc=end_dt, padding_minutes=getattr(args, "padding", 15))
+        )
+
+
 def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command is None:
         from tarcac.gui.app import launch
@@ -141,6 +165,7 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         session.scan_live(hours=args.hours)
     else:
         session.add_paths(args.paths)
+    _apply_time_args(session, args)
     return _emit_report(session, as_json=args.as_json, out=args.out, redact=not args.no_redact)
 
 

@@ -3,7 +3,8 @@
 
 """Colours, fonts, and QSS stylesheets for TARCAC (dark by default, light optional).
 
-All colour values live strictly in this module; widgets set semantic ``role`` properties.
+All colour values live strictly in this module; widgets set semantic ``role`` properties
+or query ``story_colors()`` for Story Graph rendering.
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ class Theme:
     ok_back: str
     error: str
     error_back: str
+    ai_accent: str
+    ai_hover: str
+    on_ai: str
 
 
 DARK = Theme(
@@ -56,14 +60,17 @@ DARK = Theme(
     on_accent="#06131f",
     accent_hover="#86cbff",
     selected="#1d3b57",
-    danger="#ff6b6b",
+    danger="#ff5c77",
     danger_back="#34181c",
-    warning="#f5bd5c",
+    warning="#fbbf24",
     warning_back="#2c2416",
     ok="#3fd4b6",
     ok_back="#122b26",
     error="#8f0000",
     error_back="#ffad47",
+    ai_accent="#a855f7",
+    ai_hover="#c084fc",
+    on_ai="#ffffff",
 )
 
 LIGHT = Theme(
@@ -87,6 +94,9 @@ LIGHT = Theme(
     ok_back="#e4f7f2",
     error="#8f0000",
     error_back="#ffad47",
+    ai_accent="#7c3aed",
+    ai_hover="#6d28d9",
+    on_ai="#ffffff",
 )
 
 THEMES = {t.name: t for t in (DARK, LIGHT)}
@@ -115,6 +125,20 @@ QLabel[role="error"], QPlainTextEdit[role="error"] {
 QFrame[role="card"] {
     background: $surface; border: 1px solid $line; border-radius: 10px; padding: 10px;
 }
+QPushButton[role="metric"] {
+    background: $surface; color: $text; border: 1px solid $line; border-radius: 10px;
+    padding: 10px 14px; text-align: left;
+}
+QPushButton[role="metric"]:hover {
+    background: $hover; border-color: $accent;
+}
+QPushButton[role="metric_critical"] {
+    background: $danger_back; color: $danger; border: 1px solid $danger; border-radius: 10px;
+    padding: 10px 14px; text-align: left;
+}
+QPushButton[role="metric_critical"]:hover {
+    background: $hover; border-color: $accent;
+}
 QToolBar { background: $surface; border: none; border-bottom: 1px solid $line; padding: 8px 12px; spacing: 8px; }
 QToolButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 12px; color: $text; }
 QToolButton:hover { background: $hover; }
@@ -127,8 +151,12 @@ QPushButton[role="primary"] {
     background: $accent; color: $on_accent; border-color: $accent; font-weight: 600;
 }
 QPushButton[role="primary"]:hover { background: $accent_hover; }
+QPushButton[role="ai"] {
+    background: $ai_accent; color: $on_ai; border-color: $ai_accent; font-weight: 700; padding: 6px 14px;
+}
+QPushButton[role="ai"]:hover { background: $ai_hover; }
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
-    background: $surface; color: $text; border: 1px solid $line; border-radius: 6px; padding: 6px 8px;
+    background: $surface; color: $text; border: 1px solid $line; border-radius: 6px; padding: 5px 8px;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border-color: $accent; }
 QTabWidget::pane { border: 1px solid $line; background: $window; border-radius: 6px; }
@@ -150,6 +178,23 @@ QStatusBar { background: $surface; border-top: 1px solid $line; color: $muted; }
 QProgressBar { background: $raised; border: none; border-radius: 3px; max-height: 6px; }
 QProgressBar::chunk { background: $accent; border-radius: 3px; }
 """)
+
+
+def story_colors(theme_name: str = "dark") -> dict[str, str]:
+    """Semantic palette for Story Graph nodes, edges, and canvas."""
+    t = THEMES.get(theme_name, DARK)
+    return {
+        "canvas": t.window,
+        "node_bg": t.surface,
+        "text": t.text,
+        "muted": t.muted,
+        "edge": t.accent,
+        "trigger": t.warning,
+        "preceding": t.warning,
+        "pivot": t.danger,
+        "cascade": t.accent,
+        "entity_link": t.ai_accent,
+    }
 
 
 def mono(size: int = 10) -> QFont:

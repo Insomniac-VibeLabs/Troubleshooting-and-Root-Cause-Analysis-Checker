@@ -8,14 +8,14 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
 from tarcac import __version__, log
 from tarcac.core.correlate import correlate_timeline
 from tarcac.core.discovery import collect_live_system
-from tarcac.core.intake import IngestedLog, build_bundle_bytes, ingest_paths
+from tarcac.core.intake import IngestedLog, build_bundle_bytes, ingest_paths, reparse_ingested
 from tarcac.core.models import (
     AccessGap,
     Finding,
@@ -28,8 +28,10 @@ from tarcac.core.models import (
     TimelineCluster,
     clean_text,
 )
+from tarcac.core.pivot import PivotReport, pivot_around_event, pivot_for_finding
 from tarcac.core.redaction import redact_text
 from tarcac.core.rules import evaluate_rules
+from tarcac.core.time_utils import IncidentWindow, local_offset_label, local_timezone
 
 MAX_SEARCH_HITS = 200
 MAX_CHUNK_LINES = 200
@@ -68,6 +70,8 @@ class Session:
     findings: list[Finding] = field(default_factory=list)
     timeline: list[TimelineCluster] = field(default_factory=list)
     rca_hypotheses: list[RcaHypothesis] = field(default_factory=list)
+    incident_window: IncidentWindow = field(default_factory=IncidentWindow)
+    source_tz: tzinfo = field(default_factory=local_timezone)
     updated_at: str = ""
 
     def clear(self) -> None:
@@ -78,6 +82,7 @@ class Session:
         self.findings.clear()
         self.timeline.clear()
         self.rca_hypotheses.clear()
+        self.incident_window = IncidentWindow()
         self.updated_at = ""
 
     def scan_live(self, hours: int = 24) -> None:
@@ -96,6 +101,19 @@ class Session:
             self.recompute()
             return len(logs)
 
+    def set_incident_window(self, window: IncidentWindow) -> None:
+        """Apply or clear a user-supplied incident start/end window and recompute."""
+        self.incident_window = window
+        self.recompute()
+
+    def set_source_timezone(self, tz: tzinfo) -> None:
+        """Re-interpret naive (local-time) logs with ``tz`` so they align with UTC/Zulu logs."""
+        self.source_tz = tz
+        for sid, item in list(self.ingested.items()):
+            self.ingested[sid] = reparse_ingested(item, tz)
+        log.note("session", f"Re-correlated naive log timestamps using {local_offset_label(tz)}")
+        self.recompute()
+
     def _merge_logs(self, logs: list[IngestedLog], gaps: list[AccessGap]) -> None:
         for item in logs:
             self.ingested[item.source.source_id] = item
@@ -108,13 +126,13 @@ class Session:
 
     def recompute(self) -> None:
         """Re-run deterministic low-hanging-fruit rules and timeline correlation."""
-        events = self.all_events()
+        events = self.active_events()
         self.findings = evaluate_rules(events, snapshot=self.snapshot)
         self.timeline = correlate_timeline(events)
         self.updated_at = datetime.now(tz=UTC).isoformat()
         log.note(
             "session",
-            f"Analyzed {len(self.ingested)} source(s), {len(events)} event(s), "
+            f"Analyzed {len(self.ingested)} source(s), {len(events)} active event(s), "
             f"{len(self.findings)} finding(s), {len(self.timeline)} cluster(s), {len(self.access_gaps)} access gap(s)",
         )
 
@@ -127,11 +145,49 @@ class Session:
             events.extend(item.events)
         return events
 
-    def summary_counts(self) -> dict[str, int]:
+    def active_events(self) -> list[LogEvent]:
+        """Return events filtered by the active IncidentWindow (or all events if none set)."""
+        all_ev = self.all_events()
+        if not self.incident_window.active:
+            return all_ev
+        return [ev for ev in all_ev if self.incident_window.contains(ev.timestamp)]
+
+    def timezone_summary(self) -> dict[str, Any]:
+        """Report how UTC/Zulu vs machine-local timestamps were correlated across sources."""
         events = self.all_events()
+        utc_cnt = sum(1 for e in events if e.tz_origin in ("utc", "offset"))
+        local_cnt = sum(1 for e in events if e.tz_origin == "assumed_local")
+        none_cnt = sum(1 for e in events if e.tz_origin == "none")
+        return {
+            "source_tz_offset": local_offset_label(self.source_tz),
+            "explicit_utc_or_offset_events": utc_cnt,
+            "assumed_local_events": local_cnt,
+            "untimestamped_events": none_cnt,
+            "mixed_timezones": utc_cnt > 0 and local_cnt > 0,
+        }
+
+    def pivot_finding(self, finding_id: str) -> PivotReport | None:
+        """Build a cross-log PivotReport & Story Graph centered on a specific finding."""
+        events = self.active_events()
+        for finding in self.findings:
+            if finding.finding_id.lower() == finding_id.strip().lower():
+                return pivot_for_finding(events, finding)
+        return None
+
+    def pivot_event(self, source_id: str, line_number: int) -> PivotReport | None:
+        """Build a cross-log PivotReport & Story Graph centered on any specific log line."""
+        events = self.all_events()
+        for ev in events:
+            if ev.source_id == source_id and ev.line_number == line_number:
+                return pivot_around_event(events, ev)
+        return None
+
+    def summary_counts(self) -> dict[str, int]:
+        events = self.active_events()
         return {
             "sources": len(self.ingested),
             "events": len(events),
+            "total_events": len(self.all_events()),
             "critical": sum(1 for f in self.findings if f.severity == Severity.CRITICAL),
             "errors": sum(1 for f in self.findings if f.severity == Severity.ERROR),
             "warnings": sum(1 for f in self.findings if f.severity == Severity.WARNING),
@@ -210,6 +266,8 @@ class Session:
             "tarcac_version": __version__,
             "updated_at": self.updated_at,
             "counts": self.summary_counts(),
+            "incident_window": self.incident_window.describe(display_tz=self.source_tz),
+            "timezone_correlation": self.timezone_summary(),
             "snapshot": self.snapshot.to_dict() if self.snapshot else None,
             "sources": [s.to_dict() for s in self.sources()],
             "access_gaps": [g.to_dict() for g in self.access_gaps],
@@ -225,46 +283,31 @@ class Session:
     def export_markdown(self, *, redact: bool = True) -> str:
         """Render a human-readable Markdown troubleshooting & RCA report."""
         counts = self.summary_counts()
+        tz_info = self.timezone_summary()
         lines = [
             "# TARCAC Troubleshooting & Root Cause Analysis Report",
             "",
             f"- **TARCAC version:** {__version__}",
             f"- **Generated:** {self.updated_at or datetime.now(tz=UTC).isoformat()}",
-            f"- **Sources analyzed:** {counts['sources']} ({counts['events']} events)",
+            f"- **Incident window:** {self.incident_window.describe(display_tz=self.source_tz)}",
+            f"- **Timezone correlation:** {tz_info['source_tz_offset']} "
+            f"(explicit UTC/offset: {tz_info['explicit_utc_or_offset_events']}, "
+            f"machine-local aligned: {tz_info['assumed_local_events']})",
+            f"- **Sources analyzed:** {counts['sources']} ({counts['events']} active / {counts['total_events']} total events)",
             f"- **Low-hanging fruit findings:** {counts['findings']} "
             f"({counts['critical']} critical, {counts['errors']} error, {counts['warnings']} warning)",
             f"- **Correlated incident clusters:** {counts['clusters']}",
             f"- **Access gaps (least privilege):** {counts['access_gaps']}",
         ]
         if self.snapshot:
-            lines.extend(
-                [
-                    "",
-                    "## System Snapshot",
-                    f"- **OS:** {self.snapshot.os_version} ({self.snapshot.architecture})",
-                    f"- **Privilege level:** {self.snapshot.privilege_level}",
-                    f"- **CPUs:** {self.snapshot.cpu_count}",
-                ]
-            )
-            if self.snapshot.memory_total_gb:
-                lines.append(
-                    f"- **Memory:** {self.snapshot.memory_available_gb} GB free / {self.snapshot.memory_total_gb} GB total"
+            lines.extend(self._markdown_snapshot())
+        lines.extend(self._markdown_findings())
+        if self.findings:
+            top_pivot = self.pivot_finding(self.findings[0].finding_id)
+            if top_pivot and top_pivot.nodes:
+                lines.extend(
+                    ["", "## Primary Story Graph", top_pivot.why_summary, "", top_pivot.to_mermaid()]
                 )
-        lines.extend(["", "## Low-Hanging Fruit Findings"])
-        if not self.findings:
-            lines.append("No deterministic rule matches were triggered in the collected logs.")
-        for f in self.findings:
-            lines.extend(
-                [
-                    f"### [{f.severity.value.upper()}] {f.title} (`{f.rule_id}`)",
-                    f"- **Category:** {f.category} | **Occurrences:** {f.occurrences} | **Window:** {f.first_seen} -> {f.last_seen}",
-                    f"- **Likely cause:** {f.likely_cause}",
-                    *(f"- **Next step:** {step}" for step in f.next_steps),
-                ]
-            )
-            if f.evidence:
-                ev = f.evidence[0]
-                lines.append(f"- **Sample evidence** (`{ev.source_name}:{ev.line_number}`): `{ev.excerpt}`")
         if self.timeline:
             lines.extend(["", "## Correlated Incident Timeline"])
             for cluster in self.timeline[:10]:
@@ -294,6 +337,40 @@ class Session:
                 lines.append(f"- `{gap.target}`: {gap.reason} — *{gap.least_privilege_hint}*")
         text = "\n".join(lines) + "\n"
         return redact_text(text) if redact else text
+
+    def _markdown_snapshot(self) -> list[str]:
+        assert self.snapshot is not None
+        out = [
+            "",
+            "## System Snapshot",
+            f"- **OS:** {self.snapshot.os_version} ({self.snapshot.architecture})",
+            f"- **Privilege level:** {self.snapshot.privilege_level}",
+            f"- **CPUs:** {self.snapshot.cpu_count}",
+        ]
+        if self.snapshot.memory_total_gb:
+            out.append(
+                f"- **Memory:** {self.snapshot.memory_available_gb} GB free / {self.snapshot.memory_total_gb} GB total"
+            )
+        return out
+
+    def _markdown_findings(self) -> list[str]:
+        out = ["", "## Low-Hanging Fruit Findings"]
+        if not self.findings:
+            out.append("No deterministic rule matches were triggered in the active window.")
+            return out
+        for f in self.findings:
+            out.extend(
+                [
+                    f"### [{f.severity.value.upper()}] {f.title} (`{f.rule_id}`)",
+                    f"- **Category:** {f.category} | **Occurrences:** {f.occurrences} | **Window:** {f.first_seen} -> {f.last_seen}",
+                    f"- **Diagnosis / Likely cause:** {f.likely_cause}",
+                    *(f"- **Next step:** {step}" for step in f.next_steps),
+                ]
+            )
+            if f.evidence:
+                ev = f.evidence[0]
+                out.append(f"- **Sample evidence** (`{ev.source_name}:{ev.line_number}`): `{ev.excerpt}`")
+        return out
 
 
 def _compile_search(query: str, use_regex: bool) -> re.Pattern[str]:

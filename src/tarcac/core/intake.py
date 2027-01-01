@@ -99,18 +99,22 @@ def _ingest_text(
     bytes_read: int,
     total_bytes: int,
     truncated: bool,
+    naive_tz: object = None,
 ) -> IngestedLog:
+    from datetime import tzinfo
+
+    tz = naive_tz if isinstance(naive_tz, tzinfo) else None
     source_id = make_source_id(f"{kind}:{origin}")
     events: list[LogEvent] = []
     stripped = text.lstrip()
     if stripped.startswith("["):
         try:
             loaded = json.loads(stripped)
-            events = parse_json_array(loaded, source_id, name, default_program=software or name)
+            events = parse_json_array(loaded, source_id, name, default_program=software or name, naive_tz=tz)
         except ValueError:
             events = []
     if not events:
-        events = parse_log_text(text, source_id, name, default_program=software or name)
+        events = parse_log_text(text, source_id, name, default_program=software or name, naive_tz=tz)
 
     errors = sum(1 for e in events if e.severity.rank >= 3)
     warnings = sum(1 for e in events if e.severity.rank == 2)
@@ -128,6 +132,52 @@ def _ingest_text(
         warning_count=warnings,
     )
     return IngestedLog(source=source, events=events, raw_lines=text.splitlines())
+
+
+def reparse_ingested(item: IngestedLog, naive_tz: object) -> IngestedLog:
+    """Re-parse an already ingested log using a different assumed local timezone for naive timestamps."""
+    text = "\n".join(item.raw_lines)
+    reparsed = _ingest_text(
+        text,
+        name=item.source.name,
+        origin=item.source.origin,
+        kind=item.source.kind,
+        software=item.source.software,
+        bytes_read=item.source.bytes_read,
+        total_bytes=item.source.total_bytes,
+        truncated=item.source.truncated,
+        naive_tz=naive_tz,
+    )
+    # Keep the exact original source_id so existing references stay stable
+    updated_source = LogSource(
+        source_id=item.source.source_id,
+        name=reparsed.source.name,
+        kind=reparsed.source.kind,
+        origin=item.source.origin,
+        software=reparsed.source.software,
+        bytes_read=reparsed.source.bytes_read,
+        total_bytes=reparsed.source.total_bytes,
+        truncated=reparsed.source.truncated,
+        event_count=reparsed.source.event_count,
+        error_count=reparsed.source.error_count,
+        warning_count=reparsed.source.warning_count,
+    )
+    rebound_events = [
+        LogEvent(
+            source_id=item.source.source_id,
+            source_name=e.source_name,
+            line_number=e.line_number,
+            timestamp=e.timestamp,
+            severity=e.severity,
+            program=e.program,
+            message=e.message,
+            event_id=e.event_id,
+            raw_excerpt=e.raw_excerpt,
+            tz_origin=e.tz_origin,
+        )
+        for e in reparsed.events
+    ]
+    return IngestedLog(source=updated_source, events=rebound_events, raw_lines=item.raw_lines)
 
 
 def _ingest_plain_file(

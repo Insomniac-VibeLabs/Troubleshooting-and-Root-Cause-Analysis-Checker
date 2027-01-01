@@ -171,18 +171,33 @@ class AiPanel(QWidget):
         card_layout.addLayout(row2)
 
         mcp_row = QHBoxLayout()
+        self.allow_live_check = QCheckBox(
+            "Allow AI read-only live host inspection (crash dumps, disk health, recent updates, drivers, allowlisted logs — NEVER modifies configs)"
+        )
+        mcp_row.addWidget(self.allow_live_check)
+        card_layout.addLayout(mcp_row)
+
+        ext_row = QHBoxLayout()
         mcp_lbl = QLabel("External MCP agent (`tarcac agent`):")
         mcp_lbl.setProperty("role", "muted")
         self.share_mcp_btn = QPushButton("Share Redacted Session to MCP")
         self.share_mcp_btn.clicked.connect(self._share_mcp)
         self.clear_mcp_btn = QPushButton("Revoke MCP Share")
         self.clear_mcp_btn.clicked.connect(self._clear_mcp)
-        mcp_row.addWidget(mcp_lbl)
-        mcp_row.addWidget(self.share_mcp_btn)
-        mcp_row.addWidget(self.clear_mcp_btn)
-        mcp_row.addStretch(1)
-        card_layout.addLayout(mcp_row)
+        ext_row.addWidget(mcp_lbl)
+        ext_row.addWidget(self.share_mcp_btn)
+        ext_row.addWidget(self.clear_mcp_btn)
+        ext_row.addStretch(1)
+        card_layout.addLayout(ext_row)
         return card
+
+    def focus_with_prompt(self, prompt: str) -> None:
+        """Pre-fill a targeted RCA prompt (e.g. from a BugCheck or Storage finding) and focus the input."""
+        self.prompt_edit.setText(prompt)
+        self.prompt_edit.setFocus()
+        self.status_lbl.setText(
+            "Prompt loaded for this finding. Choose a model (or enable read-only live inspection) and click Run AI Investigation."
+        )
 
     def _on_mode_changed(self, text: str) -> None:
         is_gguf = text.startswith("Load local")
@@ -240,6 +255,7 @@ class AiPanel(QWidget):
             return
         is_gguf = self.mode_combo.currentText().startswith("Load local")
         config: Any
+        live_ok = self.allow_live_check.isChecked()
         if is_gguf:
             self._gguf_settings.model_file = self.address_edit.text().strip()
             try:
@@ -248,7 +264,11 @@ class AiPanel(QWidget):
                 log.failed("ai", "Loading local GGUF model", exc)
                 self._on_error("Local Model Error", str(exc), exc, getattr(exc, "hint", ""))
                 return
-            config = agent_local.InvestigationConfig(mode="gguf", model="Local GGUF")
+            config = agent_local.InvestigationConfig(
+                mode="gguf",
+                model="Local GGUF",
+                allow_live_inspection=live_ok,
+            )
         else:
             raw_key = self.api_key_edit.text().strip()
             address = self.address_edit.text().strip()
@@ -263,6 +283,7 @@ class AiPanel(QWidget):
                 model=self.model_combo.currentText().strip(),
                 api_key=raw_key,
                 allow_remote=self.allow_remote.isChecked(),
+                allow_live_inspection=live_ok,
             )
 
         self.ask_btn.setEnabled(False)

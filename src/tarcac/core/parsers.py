@@ -8,10 +8,11 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
 from tarcac.core.models import LogEvent, Severity, clean_text
+from tarcac.core.time_utils import local_timezone
 
 MAX_MESSAGE_LEN = 1200
 MAX_EVENTS_PER_SOURCE = 25_000
@@ -80,21 +81,36 @@ def map_severity(token: str | int | None, fallback_text: str = "") -> Severity:
     return Severity.INFO
 
 
-def parse_timestamp(raw: str | int | float | None) -> datetime | None:
-    """Parse ISO-8601, epoch (s/ms/us), or RFC-3164 syslog timestamps into UTC datetime."""
+def parse_timestamp_with_origin(
+    raw: str | int | float | None,
+    *,
+    naive_tz: tzinfo | None = None,
+) -> tuple[datetime | None, str]:
+    """Parse ISO-8601, epoch (s/ms/us), or RFC-3164 timestamps into UTC plus tz_origin."""
     if raw is None or raw == "":
-        return None
+        return None, "none"
     if isinstance(raw, (int, float)):
-        return _from_epoch(float(raw))
+        return _from_epoch(float(raw)), "utc"
     text = str(raw).strip()
     if text.isdigit():
-        return _from_epoch(float(text))
+        return _from_epoch(float(text)), "utc"
+    tz = naive_tz or local_timezone()
     normalized = text.replace(",", ".").replace("Z", "+00:00")
     try:
         dt = datetime.fromisoformat(normalized)
-        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+        if dt.tzinfo is not None:
+            origin = "utc" if dt.utcoffset() == timedelta(0) else "offset"
+            return dt.astimezone(UTC), origin
+        return dt.replace(tzinfo=tz).astimezone(UTC), "assumed_local"
     except ValueError:
-        return _parse_syslog_date(text)
+        parsed = _parse_syslog_date(text, tz)
+        return (parsed, "assumed_local") if parsed else (None, "none")
+
+
+def parse_timestamp(raw: str | int | float | None, *, naive_tz: tzinfo | None = None) -> datetime | None:
+    """Parse ISO-8601, epoch (s/ms/us), or RFC-3164 syslog timestamps into UTC datetime."""
+    dt, _ = parse_timestamp_with_origin(raw, naive_tz=naive_tz)
+    return dt
 
 
 def _from_epoch(value: float) -> datetime | None:
@@ -108,12 +124,12 @@ def _from_epoch(value: float) -> datetime | None:
         return None
 
 
-def _parse_syslog_date(text: str) -> datetime | None:
-    year = datetime.now(tz=UTC).year
+def _parse_syslog_date(text: str, tz: tzinfo) -> datetime | None:
+    year = datetime.now(tz=tz).year
     for fmt in ("%b %d %H:%M:%S %Y", "%Y/%m/%d %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
         candidate = f"{text} {year}" if fmt.startswith("%b") else text
         try:
-            return datetime.strptime(candidate, fmt).replace(tzinfo=UTC)
+            return datetime.strptime(candidate, fmt).replace(tzinfo=tz).astimezone(UTC)
         except ValueError:
             continue
     return None
@@ -137,6 +153,8 @@ def _parse_json_line(
     source_name: str,
     line_number: int,
     default_program: str,
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> LogEvent | None:
     try:
         obj = json.loads(line)
@@ -160,16 +178,18 @@ def _parse_json_line(
     )
     raw_id = _first_present(obj, ("EventID", "event_id", "Id"))
     event_id = str(raw_id) if raw_id is not None else _extract_event_id(msg_str)
+    ts, tz_origin = parse_timestamp_with_origin(ts_val, naive_tz=naive_tz)
     return LogEvent(
         source_id=source_id,
         source_name=source_name,
         line_number=line_number,
-        timestamp=parse_timestamp(ts_val),
+        timestamp=ts,
         severity=map_severity(lvl_val, msg_str),
         program=clean_text(str(prog_val), 80),
         message=msg_str,
         event_id=clean_text(event_id, 24),
         raw_excerpt=clean_text(line, 400),
+        tz_origin=tz_origin,
     )
 
 
@@ -193,6 +213,8 @@ def parse_windows_xml(
     source_id: str,
     source_name: str,
     default_program: str = "windows-event",
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> list[LogEvent]:
     """Parse Windows Event Log XML output (e.g. from wevtutil qe /f:xml)."""
     wrapped = text.strip()
@@ -208,7 +230,7 @@ def parse_windows_xml(
     for idx, elem in enumerate(root.iter(), start=1):
         if _strip_ns(elem.tag) != "Event":
             continue
-        event = _xml_event_to_log_event(elem, source_id, source_name, idx, default_program)
+        event = _xml_event_to_log_event(elem, source_id, source_name, idx, default_program, naive_tz=naive_tz)
         if event is not None:
             events.append(event)
         if len(events) >= MAX_EVENTS_PER_SOURCE:
@@ -222,6 +244,8 @@ def _xml_event_to_log_event(
     source_name: str,
     index: int,
     default_program: str,
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> LogEvent | None:
     provider = default_program
     event_id = ""
@@ -243,16 +267,18 @@ def _xml_event_to_log_event(
             val = child.text.strip()
             data_parts.append(f"{key}={val}" if key else val)
     message = "; ".join(data_parts) or f"Event {event_id} from {provider}"
+    ts, tz_origin = parse_timestamp_with_origin(ts_raw, naive_tz=naive_tz)
     return LogEvent(
         source_id=source_id,
         source_name=source_name,
         line_number=index,
-        timestamp=parse_timestamp(ts_raw),
+        timestamp=ts,
         severity=_win_level_to_severity(level),
         program=clean_text(provider, 80),
         message=clean_text(message, MAX_MESSAGE_LEN),
         event_id=clean_text(event_id, 24),
         raw_excerpt=clean_text(message, 400),
+        tz_origin=tz_origin,
     )
 
 
@@ -262,36 +288,42 @@ def _parse_text_line(
     source_name: str,
     line_number: int,
     default_program: str,
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> LogEvent:
     iso = _ISO_LINE.match(line)
     if iso:
         msg = clean_text(iso.group("msg"), MAX_MESSAGE_LEN)
         prog = clean_text(iso.group("prog") or default_program, 80)
+        ts, tz_origin = parse_timestamp_with_origin(iso.group("ts"), naive_tz=naive_tz)
         return LogEvent(
             source_id=source_id,
             source_name=source_name,
             line_number=line_number,
-            timestamp=parse_timestamp(iso.group("ts")),
+            timestamp=ts,
             severity=map_severity(iso.group("lvl"), msg),
             program=prog,
             message=msg,
             event_id=_extract_event_id(msg),
             raw_excerpt=clean_text(line, 400),
+            tz_origin=tz_origin,
         )
     sys_match = _SYSLOG_3164.match(line)
     if sys_match:
         ts_str = f"{sys_match.group('mon')} {sys_match.group('day')} {sys_match.group('time')}"
         msg = clean_text(sys_match.group("msg"), MAX_MESSAGE_LEN)
+        ts, tz_origin = parse_timestamp_with_origin(ts_str, naive_tz=naive_tz)
         return LogEvent(
             source_id=source_id,
             source_name=source_name,
             line_number=line_number,
-            timestamp=parse_timestamp(ts_str),
+            timestamp=ts,
             severity=map_severity(None, msg),
             program=clean_text(sys_match.group("prog"), 80),
             message=msg,
             event_id=_extract_event_id(msg),
             raw_excerpt=clean_text(line, 400),
+            tz_origin=tz_origin,
         )
     msg = clean_text(line, MAX_MESSAGE_LEN)
     return LogEvent(
@@ -304,6 +336,7 @@ def _parse_text_line(
         message=msg,
         event_id=_extract_event_id(msg),
         raw_excerpt=clean_text(line, 400),
+        tz_origin="none",
     )
 
 
@@ -319,6 +352,7 @@ def _merge_continuation(previous: LogEvent, extra_line: str) -> LogEvent:
         message=merged_msg,
         event_id=previous.event_id,
         raw_excerpt=previous.raw_excerpt,
+        tz_origin=previous.tz_origin,
     )
 
 
@@ -327,12 +361,14 @@ def parse_log_text(
     source_id: str,
     source_name: str,
     default_program: str = "",
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> list[LogEvent]:
     """Auto-detect and parse XML, JSONL, syslog, ISO-timestamped, or plain-text log content."""
     program = default_program or source_name
     stripped = text.lstrip()
     if stripped.startswith(("<Event", "<Events", "<?xml")):
-        xml_events = parse_windows_xml(stripped, source_id, source_name, program)
+        xml_events = parse_windows_xml(stripped, source_id, source_name, program, naive_tz=naive_tz)
         if xml_events:
             return xml_events
 
@@ -341,7 +377,9 @@ def parse_log_text(
         if not raw_line.strip():
             continue
         if raw_line.lstrip().startswith("{"):
-            parsed_json = _parse_json_line(raw_line, source_id, source_name, line_no, program)
+            parsed_json = _parse_json_line(
+                raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz
+            )
             if parsed_json is not None:
                 events.append(parsed_json)
                 if len(events) >= MAX_EVENTS_PER_SOURCE:
@@ -350,7 +388,7 @@ def parse_log_text(
         if events and _CONTINUATION.match(raw_line):
             events[-1] = _merge_continuation(events[-1], raw_line)
             continue
-        events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program))
+        events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz))
         if len(events) >= MAX_EVENTS_PER_SOURCE:
             break
     return events
@@ -361,6 +399,8 @@ def parse_json_array(
     source_id: str,
     source_name: str,
     default_program: str = "",
+    *,
+    naive_tz: tzinfo | None = None,
 ) -> list[LogEvent]:
     """Parse a JSON list of event objects."""
     if not isinstance(data, list):
@@ -374,6 +414,7 @@ def parse_json_array(
                 source_name,
                 idx,
                 default_program or source_name,
+                naive_tz=naive_tz,
             )
             if ev is not None:
                 events.append(ev)

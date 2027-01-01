@@ -21,7 +21,7 @@ This file is the single source of project rules for AI agents. Claude Code reads
 - Update `AGENTS.md`, `README.md`, and `docs/guide.md` whenever architecture, commands, rules, or limits change.
 - Run `python scripts/check_repo.py` to verify MIT copyright headers and ensure no stray binaries or archives are committed.
 - Add tests that fail without your change; do not lower coverage/complexity limits or skip checks to force a pass.
-- Work on a feature branch and open a pull request instead of pushing directly to `main`.
+- Work on a feature branch and open a pull request instead of pushing directly to `main`. **Never merge a pull request automatically** — merging is strictly for a human maintainer.
 
 ## Setup and checks
 
@@ -55,22 +55,25 @@ DeepSource (`.deepsource.toml`) and SonarQube Cloud (`.sonarcloud.properties`) a
 | Path | Responsibility |
 | :--- | :--- |
 | `src/tarcac/core/models.py` | Bounded dataclasses (`LogEvent`, `LogSource`, `SoftwareItem`, `SystemSnapshot`, `AccessGap`, `Finding`, `TimelineCluster`, `RcaHypothesis`) and `clean_text` |
+| `src/tarcac/core/time_utils.py` | UTC/Zulu vs machine-local timezone correlation and `IncidentWindow` start/end filtering |
 | `src/tarcac/core/redaction.py` | Secret, token, key, credential, and home-path redactor |
 | `src/tarcac/core/privilege.py` | Least-privilege inspection, read-only group hints, and opt-in scoped `collect` launcher |
-| `src/tarcac/core/parsers.py` | Multi-format parser (ISO-8601, syslog, JSON/JSONL/journald, Windows Event XML, stacktrace merging) |
-| `src/tarcac/core/intake.py` | Safe file, folder, and archive (`.zip`, `.tar.gz`, `.gz`) ingestion with zip-slip/bomb caps |
+| `src/tarcac/core/parsers.py` | Multi-format parser (ISO-8601, syslog, JSON/JSONL/journald, Windows Event XML, stacktrace merging, timezone origin tracking) |
+| `src/tarcac/core/intake.py` | Safe file, folder, and archive (`.zip`, `.tar.gz`, `.gz`) ingestion with zip-slip/bomb caps and timezone re-parsing |
 | `src/tarcac/core/discovery.py` | Read-only live host health snapshot, installed software/services discovery, and OS/app log collection |
-| `src/tarcac/core/rules.py` | Deterministic offline "low-hanging fruit" rule engine + snapshot health checks |
+| `src/tarcac/core/rules.py` | Provider-scoped deterministic offline rules + BugCheck/module/device/OOM field decoders + snapshot health checks |
 | `src/tarcac/core/correlate.py` | Cross-log UTC incident timeline clustering (trigger vs cascading symptoms) |
-| `src/tarcac/core/session.py` | Session state, log search/chunk reading, Markdown/JSON report export, and portable ZIP bundle creation |
-| `src/tarcac/agent/tools.py` | Bounded, redacted, read-only RCA tools for local LLMs and MCP agents |
+| `src/tarcac/core/pivot.py` | Cross-log event pivoting, entity extraction, and causal Story Graph (nodes/edges + Mermaid export) |
+| `src/tarcac/core/session.py` | Session state, incident window & timezone alignment, log search/chunk reading, pivoting, Markdown/JSON export, and portable ZIP bundles |
+| `src/tarcac/agent/tools.py` | Bounded, redacted, read-only RCA & pivot tools for local LLMs and MCP agents |
+| `src/tarcac/agent/live_inspect.py` | Opt-in, strictly read-only, allowlisted live host inspection tools (crash dumps, storage health, recent updates, drivers/services, network, allowlisted logs) |
 | `src/tarcac/agent/local.py` | OpenAI-compatible client (Ollama, LM Studio, llama.cpp server, consented HTTPS) + multi-step RCA loop |
 | `src/tarcac/agent/runner.py` | Embedded `.gguf` loader using the native `tarcac-llm` library |
 | `src/tarcac/agent/server.py` | MCP stdio server (`tarcac agent`) reading only explicitly shared redacted sessions |
 | `src/tarcac/log.py` | In-memory diagnostic log, `Explained` error class, and `format_ai_bug_report` Markdown exporter |
 | `src/tarcac/credits.py` | Copyright (`Stephan Busch and Insomniac-VibeLabs`) and third-party open-source project credits shown in **About** |
-| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `theme.py`, `feedback.py`, `ai_panel.py`) |
-| `src/tarcac/cli.py` | Headless CLI (`scan`, `analyze`, `collect`, `agent`, `selftest`, `--diagnostic-log`) |
+| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `theme.py`, `feedback.py`, `ai_panel.py`, `story_graph.py`, `window_bar.py`) |
+| `src/tarcac/cli.py` | Headless CLI (`scan`, `analyze`, `collect`, `agent`, `selftest`, `--start`/`--end`/`--source-tz`, `--diagnostic-log`) |
 | `llm/` | Pinned C++ `llama.cpp` wrapper (`tarcac_llm.cpp`) with no open network sockets |
 | `packaging/` | PyInstaller spec (`tarcac.spec`), icon generator, and Windows/Linux portable smoke tests |
 | `scripts/` | Repo guardrails (`check_repo.py`) and release notes builder (`release_notes.py`) |

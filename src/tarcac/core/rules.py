@@ -3,9 +3,10 @@
 
 """Built-in deterministic 'low-hanging fruit' troubleshooting rule engine.
 
-Runs completely offline and fast across normalized OS and application log events plus
-the optional live SystemSnapshot. Groups repeated occurrences into deduplicated Findings
-with concrete evidence references and practical next-step checks.
+Runs completely offline across normalized OS and application log events plus the live
+SystemSnapshot. Scopes Windows Event IDs to their real providers to prevent false positives,
+and decodes structured event fields (BugCheck stop codes, faulting modules, devices, services)
+so findings point toward *why* an issue happened rather than merely echoing raw text.
 """
 
 from __future__ import annotations
@@ -15,6 +16,127 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from tarcac.core.models import EvidenceRef, Finding, LogEvent, Severity, SystemSnapshot, clean_text
+
+# Common Windows BugCheck stop codes -> (symbolic name, specific root-cause meaning)
+BUGCHECK_CODES: dict[int, tuple[str, str]] = {
+    0x0: (
+        "POWER_LOSS_OR_HARD_RESET (BugcheckCode=0)",
+        "Windows restarted without writing a BSOD crash dump. Typically caused by PSU/battery power drop, "
+        "GPU/VRM transient spike, thermal shutdown, BIOS/UEFI crash, or forced power-button hold.",
+    ),
+    0xA: (
+        "IRQL_NOT_LESS_OR_EQUAL",
+        "A kernel-mode driver accessed invalid paged memory at a high IRQL — usually a buggy driver or bad RAM.",
+    ),
+    0x1A: (
+        "MEMORY_MANAGEMENT",
+        "Severe virtual/physical memory fault — strongly points to failing RAM, XMP/DOCP instability, or storage pagefile corruption.",
+    ),
+    0x1E: (
+        "KMODE_EXCEPTION_NOT_HANDLED",
+        "A kernel-mode driver threw an unhandled exception — inspect recently updated drivers or security/antivirus kernel modules.",
+    ),
+    0x3B: (
+        "SYSTEM_SERVICE_EXCEPTION",
+        "Exception while transitioning from user to kernel code — often graphics drivers (GPU), overlay software, or kernel filters.",
+    ),
+    0x50: (
+        "PAGE_FAULT_IN_NONPAGED_AREA",
+        "Invalid system memory reference — commonly faulty RAM, corrupt NTFS volume, or incompatible driver.",
+    ),
+    0x7A: (
+        "KERNEL_DATA_INPAGE_ERROR",
+        "Requested kernel page could not be read from disk/pagefile — strongly points to SSD/NVMe failure, cable/controller fault, or bad blocks.",
+    ),
+    0x7E: (
+        "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED",
+        "A system thread generated an unhandled exception — inspect driver versions and hardware compatibility.",
+    ),
+    0x9F: (
+        "DRIVER_POWER_STATE_FAILURE",
+        "A driver failed to complete a sleep/wake/power IRP in time — usually GPU, Wi-Fi/NIC, USB hub, or storage power-management driver.",
+    ),
+    0xD1: (
+        "DRIVER_IRQL_NOT_LESS_OR_EQUAL",
+        "A specific kernel driver attempted an invalid memory access at elevated IRQL (commonly network, storage, or GPU driver).",
+    ),
+    0xEF: (
+        "CRITICAL_PROCESS_DIED",
+        "A critical Windows system process exited unexpectedly — check system file integrity, storage I/O errors, or corrupt drivers.",
+    ),
+    0x101: (
+        "CLOCK_WATCHDOG_TIMEOUT",
+        "A secondary CPU core stopped responding to interrupts — points to unstable CPU overclock/undervolt, BIOS microcode, or hardware fault.",
+    ),
+    0x116: (
+        "VIDEO_TDR_FAILURE",
+        "Display driver hung and failed to recover during Timeout Detection & Recovery — GPU driver bug, overheating, or GPU power instability.",
+    ),
+    0x124: (
+        "WHEA_UNCORRECTABLE_ERROR",
+        "Fatal hardware error reported by CPU/PCIe/memory controller — check WHEA-Logger events, cooling, BIOS, RAM, and PSU.",
+    ),
+    0x133: (
+        "DPC_WATCHDOG_VIOLATION",
+        "A driver spent too long in a Deferred Procedure Call — frequently SSD/NVMe firmware, Wi-Fi/NIC driver, or GPU driver.",
+    ),
+    0x139: (
+        "KERNEL_SECURITY_CHECK_FAILURE",
+        "Kernel detected critical data structure corruption — buggy driver or failing RAM.",
+    ),
+}
+
+_BUGCHECK_RE = re.compile(r"BugcheckCode\s*=\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+_POWER_BTN_RE = re.compile(r"PowerButtonTimestamp\s*=\s*(\d+)", re.IGNORECASE)
+_SLEEP_RE = re.compile(r"SleepInProgress\s*=\s*(\d+|true|false)", re.IGNORECASE)
+_FAULT_APP_RE = re.compile(r"Faulting application name:\s*([^,;]+)", re.IGNORECASE)
+_FAULT_MOD_RE = re.compile(r"Faulting module name:\s*([^,;]+)", re.IGNORECASE)
+_DEVICE_RE = re.compile(r"(\\Device\\[A-Za-z0-9_\\]+|\b(?:nvme\d+n\d+(?:p\d+)?|sd[a-z]\d*|dm-\d+)\b)")
+_OOM_PROC_RE = re.compile(r"Killed process\s+(\d+)\s+\(([^)]+)\)", re.IGNORECASE)
+
+
+def decode_event_insight(event: LogEvent) -> str:
+    """Decode structured error fields from an event into a concrete diagnostic explanation."""
+    msg = event.message
+    bc_match = _BUGCHECK_RE.search(msg)
+    if bc_match:
+        raw_val = bc_match.group(1)
+        code = int(raw_val, 16) if raw_val.lower().startswith("0x") else int(raw_val)
+        name, meaning = BUGCHECK_CODES.get(
+            code,
+            (
+                f"STOP 0x{code:X}",
+                "Inspect the matching minidump or preceding driver/hardware events for this stop code.",
+            ),
+        )
+        extras: list[str] = []
+        pwr = _POWER_BTN_RE.search(msg)
+        if pwr and pwr.group(1) != "0":
+            extras.append("PowerButtonTimestamp is non-zero (user/chassis power button was pressed).")
+        slp = _SLEEP_RE.search(msg)
+        if slp and slp.group(1).lower() not in ("0", "false"):
+            extras.append(
+                f"SleepInProgress={slp.group(1)} (crash occurred during sleep/hibernate transition)."
+            )
+        suffix = f" {' '.join(extras)}" if extras else ""
+        return f"Decoded {name} (0x{code:X}): {meaning}{suffix}"
+
+    oom = _OOM_PROC_RE.search(msg)
+    if oom:
+        return f"Linux OOM killer terminated process '{oom.group(2)}' (PID {oom.group(1)}) due to memory exhaustion."
+
+    app_m = _FAULT_APP_RE.search(msg)
+    mod_m = _FAULT_MOD_RE.search(msg)
+    if app_m or mod_m:
+        app = app_m.group(1).strip() if app_m else "unknown app"
+        mod = mod_m.group(1).strip() if mod_m else "unknown module"
+        return f"Application '{app}' crashed inside module '{mod}' — inspect version/updates for '{mod}'."
+
+    dev_m = _DEVICE_RE.search(msg)
+    if dev_m:
+        return f"Storage/device error specifically targeting '{dev_m.group(1)}' — check health and cabling for that device."
+
+    return ""
 
 
 @dataclass(frozen=True)
@@ -29,6 +151,8 @@ class Rule:
     likely_cause: str
     next_steps: tuple[str, ...]
     event_ids: frozenset[str] = frozenset()
+    providers: tuple[str, ...] = ()  # If non-empty, event_ids ONLY match these Event Providers
+    min_severity: Severity = Severity.INFO
 
 
 RULES: tuple[Rule, ...] = (
@@ -44,9 +168,8 @@ RULES: tuple[Rule, ...] = (
         ),
         likely_cause="System or container RAM + swap was exhausted, forcing the OS or runtime to kill a process.",
         next_steps=(
-            "Identify which process had the highest RSS/oom_score before the kill.",
+            "Pivot on this event to see which service or workload spiked memory right before the kill.",
             "Check memory limits (cgroup/container limits or Windows pagefile size).",
-            "Look for a memory leak or traffic spike preceding the first OOM timestamp.",
         ),
     ),
     Rule(
@@ -60,8 +183,8 @@ RULES: tuple[Rule, ...] = (
         ),
         likely_cause="A target filesystem, temp directory, or log partition ran out of free blocks or inodes.",
         next_steps=(
-            "Check free disk space and inode usage (`df -h` and `df -i` on Linux, or Drive Properties on Windows).",
-            "Inspect runaway log files, temp folders, crash dumps, or database WAL/transaction logs.",
+            "Check free disk space and inode usage (`df -h` / `df -i` or Windows Drive Properties).",
+            "Pivot across logs at this timestamp to see which downstream apps failed because they could not write.",
         ),
     ),
     Rule(
@@ -70,14 +193,16 @@ RULES: tuple[Rule, ...] = (
         title="Kernel panic, BSOD/BugCheck, or unexpected power loss",
         severity=Severity.CRITICAL,
         pattern=re.compile(
-            r"Kernel panic|BUG: unable to handle|general protection fault|The computer has rebooted from a bugcheck|The system has rebooted without cleanly shutting down|STOPCODE|IRQL_NOT_LESS_OR_EQUAL|PAGE_FAULT_IN_NONPAGED_AREA",
+            r"Kernel panic|BUG: unable to handle|general protection fault|The computer has rebooted from a bugcheck|The system has rebooted without cleanly shutting down|STOPCODE|IRQL_NOT_LESS_OR_EQUAL|PAGE_FAULT_IN_NONPAGED_AREA|BugcheckCode=",
             re.IGNORECASE,
         ),
         event_ids=frozenset({"41", "1001", "6008"}),
-        likely_cause="Faulty kernel driver, hardware/memory instability, power loss, or firmware/OS bug.",
+        providers=("kernel-power", "bugcheck", "wer-systemerrorreporting", "eventlog"),
+        min_severity=Severity.WARNING,
+        likely_cause="Faulty kernel driver, power/PSU/thermal reset (if BugcheckCode=0), RAM instability, or OS bug.",
         next_steps=(
-            "Check recently installed or updated drivers and OS patches prior to the crash.",
-            "Inspect hardware diagnostics (RAM/ECC, power supply, thermal logs, minidump/kdump).",
+            "Click 'Pivot & Story Graph' to inspect WHEA, driver, service, and storage events in the 5 minutes BEFORE the crash.",
+            "Check decoded BugcheckCode above and inspect C:\\Windows\\Minidump (or Linux kdump) via AI Investigation.",
         ),
     ),
     Rule(
@@ -86,31 +211,45 @@ RULES: tuple[Rule, ...] = (
         title="Storage I/O, filesystem corruption, or bad sector error",
         severity=Severity.CRITICAL,
         pattern=re.compile(
-            r"I/O error, dev|EXT4-fs error|XFS .*error|BTRFS error|blk_update_request|nvme\d+.*reset|has a bad block|NTFS.*corrupt|The device.*is not ready|Read-only file system|SMART.*fail",
+            r"I/O error, dev|EXT4-fs error|XFS .*error|BTRFS error|blk_update_request|nvme\d+.*reset|has a bad block|NTFS.*corrupt|The device.*is not ready|Read-only file system|SMART.*fail|Reset to device.*was issued|The IO operation at logical block address.*was retried",
             re.IGNORECASE,
         ),
         event_ids=frozenset({"7", "51", "55", "129", "153"}),
-        likely_cause="Failing drive/SSD, loose cable/controller timeout, or filesystem metadata corruption.",
+        providers=(
+            "disk",
+            "ntfs",
+            "volsnap",
+            "stornvme",
+            "storahci",
+            "partmgr",
+            "iastor",
+            "nvme",
+            "classpnp",
+        ),
+        min_severity=Severity.WARNING,
+        likely_cause="Failing drive/SSD, NVMe/SATA controller timeout, loose cable, or filesystem metadata corruption.",
         next_steps=(
             "Back up critical data immediately before running intrusive repairs.",
-            "Check SMART health (`smartctl -a`) and storage controller firmware/cabling.",
-            "Run filesystem integrity check (`fsck` / `chkdsk /scan`).",
+            "Use AI Live Inspection (`inspect_storage_health`) or `smartctl -a` to check SMART health and disk model.",
+            "Pivot around this timestamp to see which applications or pagefile reads stalled during the I/O reset.",
         ),
     ),
     Rule(
         rule_id="SYS-HARDWARE-THERMAL",
         category="Kernel & Hardware",
-        title="Hardware MCE or CPU thermal throttling detected",
+        title="Hardware MCE/WHEA or CPU thermal throttling detected",
         severity=Severity.ERROR,
         pattern=re.compile(
-            r"Machine check events logged|mce: \[Hardware Error\]|cpu clock throttled|Package temperature above threshold|WHEA-Logger|corrected hardware error",
+            r"Machine check events logged|mce: \[Hardware Error\]|cpu clock throttled|Package temperature above threshold|corrected hardware error|fatal hardware error",
             re.IGNORECASE,
         ),
         event_ids=frozenset({"18", "19"}),
-        likely_cause="CPU overheating, failing RAM/ECC module, or unstable power/PCIe hardware.",
+        providers=("whea-logger", "kernel-power", "acpi"),
+        min_severity=Severity.WARNING,
+        likely_cause="CPU overheating, failing RAM/ECC module, PCIe bus fault, or unstable power delivery.",
         next_steps=(
-            "Inspect CPU/GPU temperatures, cooling fans, and BIOS/UEFI hardware event logs.",
-            "Run memory diagnostics if WHEA or MCE errors repeat.",
+            "Pivot on this timestamp — WHEA/MCE errors right before a Kernel-Power 41 strongly confirm a hardware root cause.",
+            "Inspect CPU/GPU temperatures, BIOS/UEFI logs, and run memory diagnostics.",
         ),
     ),
     # --- Resource Limits ---
@@ -125,8 +264,8 @@ RULES: tuple[Rule, ...] = (
         ),
         likely_cause="A service leaked file/socket handles or hit its configured `nofile` / `ulimit` cap.",
         next_steps=(
-            "Check open descriptors per process (`lsof` / `/proc/<pid>/fd` or Handle/Process Explorer).",
-            "Compare current usage against `ulimit -n` / systemd `LimitNOFILE`.",
+            "Check open descriptors per process (`lsof` / `/proc/<pid>/fd` or Process Explorer).",
+            "Compare usage against `ulimit -n` / systemd `LimitNOFILE`.",
         ),
     ),
     Rule(
@@ -140,7 +279,7 @@ RULES: tuple[Rule, ...] = (
         ),
         likely_cause="Another process or a stale instance is already bound to the requested port/address.",
         next_steps=(
-            "Identify the listener owning the port (`ss -tulpn` on Linux or `netstat -ano` on Windows).",
+            "Identify the listener owning the port (`ss -tulpn` or `netstat -ano`, or AI `inspect_network_state`).",
             "Stop duplicate service instances or change the conflicting port configuration.",
         ),
     ),
@@ -155,9 +294,11 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"7023", "7024", "7031", "7034"}),
+        providers=("service control manager",),
+        min_severity=Severity.WARNING,
         likely_cause="A background service is exiting with a fatal error or crashing on startup.",
         next_steps=(
-            "Read the log lines immediately *before* the first exit/termination event in the same service.",
+            "Click 'Pivot & Story Graph' to inspect the service's own application logs immediately BEFORE exit.",
             "Check recent config edits, missing environment variables, or dependency services.",
         ),
     ),
@@ -171,10 +312,12 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"1000", "1002", "1026"}),
+        providers=("application error", "application hang", ".net runtime"),
+        min_severity=Severity.ERROR,
         likely_cause="Native memory fault, incompatible library/runtime, or unhandled application crash.",
         next_steps=(
-            "Check the faulting module/library name and version in the crash event.",
-            "Correlate with recent software/driver updates or corrupted user/app data.",
+            "Check the faulting module/library name and pivot across other logs mentioning that application.",
+            "Check recent updates (`inspect_recent_changes`) for the faulting app or runtime.",
         ),
     ),
     Rule(
@@ -203,6 +346,8 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"20", "25"}),
+        providers=("windowsupdateclient", "cbs", "servicing"),
+        min_severity=Severity.ERROR,
         likely_cause="Interrupted installation, broken package dependencies, corrupted component store, or low disk space.",
         next_steps=(
             "Confirm sufficient free space on system and boot partitions.",
@@ -220,6 +365,8 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"1014"}),
+        providers=("dns client", "dns-client"),
+        min_severity=Severity.WARNING,
         likely_cause="DNS server unreachable, misconfigured `/etc/resolv.conf` or DNS settings, VPN split-DNS issue, or typo in hostname.",
         next_steps=(
             "Verify DNS server reachability and resolve the failing hostname manually (`nslookup`/`dig`).",
@@ -236,6 +383,8 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"36871", "36874", "36887", "36888"}),
+        providers=("schannel",),
+        min_severity=Severity.ERROR,
         likely_cause="Expired/untrusted TLS certificate, missing corporate CA bundle, TLS version mismatch, or skewed system clock.",
         next_steps=(
             "Check system clock/NTP synchronization first (skewed clocks break certificate validity).",
@@ -283,6 +432,7 @@ RULES: tuple[Rule, ...] = (
             re.IGNORECASE,
         ),
         event_ids=frozenset({"4625"}),
+        providers=("security-auditing", "security"),
         likely_cause="Expired password/API token, locked account, wrong credentials, or clock skew (Kerberos/JWT).",
         next_steps=(
             "Verify whether the failing account/token recently rotated or expired.",
@@ -331,7 +481,7 @@ RULES: tuple[Rule, ...] = (
         ),
         likely_cause="Upstream application crashed, timed out, or failed a downstream dependency call.",
         next_steps=(
-            "Correlate the first 5xx timestamp with backend application or database errors in the timeline.",
+            "Pivot on the first 5xx timestamp to see the backend crash or database error that triggered it.",
         ),
     ),
     Rule(
@@ -351,9 +501,16 @@ RULES: tuple[Rule, ...] = (
 )
 
 
+def _provider_matches(rule: Rule, program: str) -> bool:
+    if not rule.providers:
+        return True
+    prog_low = program.lower()
+    return any(p in prog_low for p in rule.providers)
+
+
 def _event_matches(rule: Rule, event: LogEvent) -> bool:
     if rule.event_ids and event.event_id in rule.event_ids:
-        return True
+        return bool(_provider_matches(rule, event.program) and event.severity.rank >= rule.min_severity.rank)
     return bool(rule.pattern.search(event.message))
 
 
@@ -377,7 +534,7 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                     title=f"Critically low disk space on {disk.mount}",
                     severity=Severity.CRITICAL,
                     summary=f"Mount '{disk.mount}' is {disk.percent_used:.1f}% full ({disk.free_gb:.2f} GB free of {disk.total_gb:.2f} GB).",
-                    likely_cause="Filesystem is nearly full, which causes silent write failures, DB corruption, and service crashes.",
+                    likely_cause="Filesystem is nearly full, causing silent write failures, DB corruption, and service crashes.",
                     next_steps=(
                         f"Free space on {disk.mount} immediately (check large logs, caches, temp files, or old packages).",
                     ),
@@ -408,7 +565,7 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                 summary=f"Failed services reported by host: {joined}",
                 likely_cause="One or more managed background services failed to start or crashed.",
                 next_steps=(
-                    "Inspect the logs for each failed service listed above in the Log Explorer or Timeline tab.",
+                    "Inspect the logs for each failed service listed above in Log Explorer or Story Graph.",
                 ),
                 occurrences=len(snapshot.failed_services),
                 first_seen=now,
@@ -479,6 +636,11 @@ def evaluate_rules(
         first_seen = _format_ts(dated[0]) if dated else "unknown"
         last_seen = _format_ts(dated[-1]) if dated else "unknown"
         sources = tuple(dict.fromkeys(e.source_name for e in matched_events))
+        insights = list(dict.fromkeys(i for e in matched_events[:10] if (i := decode_event_insight(e))))
+        likely_cause = insights[0] if insights else rule.likely_cause
+        summary = f"Matched {len(matched_events)} event(s) across {len(sources)} source(s): {', '.join(sources[:4])}."
+        if len(insights) > 1:
+            summary += f" Also decoded: {insights[1]}"
         evidence = tuple(
             EvidenceRef(
                 source_id=e.source_id,
@@ -487,7 +649,7 @@ def evaluate_rules(
                 timestamp=_format_ts(e),
                 excerpt=clean_text(e.message, 320),
             )
-            for e in matched_events[:6]
+            for e in matched_events[:8]
         )
         findings.append(
             Finding(
@@ -496,8 +658,8 @@ def evaluate_rules(
                 category=rule.category,
                 title=rule.title,
                 severity=rule.severity,
-                summary=f"Matched {len(matched_events)} event(s) across {len(sources)} source(s): {', '.join(sources[:4])}.",
-                likely_cause=rule.likely_cause,
+                summary=summary,
+                likely_cause=likely_cause,
                 next_steps=rule.next_steps,
                 occurrences=len(matched_events),
                 first_seen=first_seen,

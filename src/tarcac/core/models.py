@@ -61,6 +61,7 @@ class LogEvent:
     message: str
     event_id: str = ""
     raw_excerpt: str = ""
+    tz_origin: str = "explicit"  # "utc", "offset", "assumed_local", or "none"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +69,7 @@ class LogEvent:
             "source_name": self.source_name,
             "line_number": self.line_number,
             "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "tz_origin": self.tz_origin,
             "severity": self.severity.value,
             "program": self.program,
             "event_id": self.event_id,

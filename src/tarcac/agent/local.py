@@ -139,6 +139,7 @@ class InvestigationConfig:
     model: str = ""
     api_key: str = ""
     allow_remote: bool = False
+    allow_live_inspection: bool = False
     max_steps: int = MAX_STEPS
 
 
@@ -151,7 +152,11 @@ def investigate_session(
     on_progress: Callable[[str], None] | None = None,
 ) -> str:
     """Run a bounded multi-step tool-calling RCA investigation against ``session``."""
-    tools = RcaTools(session, author_fn=lambda: config.model or "Local GGUF")
+    tools = RcaTools(
+        session,
+        author_fn=lambda: config.model or "Local GGUF",
+        allow_live_inspection=config.allow_live_inspection,
+    )
     send = _build_sender(config, gguf_runner)
 
     messages: list[dict[str, Any]] = [

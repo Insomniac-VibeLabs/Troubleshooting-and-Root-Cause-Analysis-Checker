@@ -4,7 +4,15 @@ All notable changes to **TARCAC (Troubleshooting and Root Cause Analysis Checker
 
 ## Unreleased
 
-- Ready for upcoming enhancements.
+### Added
+- **Redesigned tactical magnifying-glass icon** (`logo.svg`) showing a precision lens locking onto a root-cause causal node graph.
+- **Cross-log Event Pivoting & interactive Story Graph** (`core/pivot.py`, `gui/story_graph.py`): click **Pivot Across Logs & Show Story Graph** (or double-click any finding) to trace preceding events, cascading symptoms, and shared drivers/services/devices across all logs, with clickable nodes, re-pivoting, Log Explorer jump, and Mermaid export.
+- **Incident Time Window prompt & UTC/Local timezone correlation** (`core/time_utils.py`, `gui/window_bar.py`): prompt for when an issue started and resolved (with ±minute context buffer) and align naive machine-local logs against UTC/Zulu logs in both GUI and CLI (`--start`, `--end`, `--padding`, `--source-tz`).
+- **Clickable Metric Bar & sortable tables**: click any Overview metric card (`Critical`, `Errors`, `Warnings`, `Incident Clusters`, `Log Sources`, `Access Gaps`) to jump straight to that filtered/sorted view; click any column header to sort numerically or alphabetically.
+- **Prominent AI Investigation & opt-in read-only Live Host Inspection** (`agent/live_inspect.py`): added toolbar and per-finding **Investigate with AI** buttons plus opt-in, strictly read-only host tools (`inspect_crash_dumps`, `inspect_storage_health`, `inspect_recent_changes`, `inspect_drivers_or_service`, `inspect_network_state`, `read_allowed_log_file`) so AI agents can investigate deeper without ever modifying configs or settings.
+
+### Fixed
+- **Provider-scoped Windows Event ID rules & field decoders** (`core/rules.py`): scoped Event IDs (such as `55`, `41`, `1001`, `6008`, `18`, `19`) to their real Windows Event Providers so benign `Kernel-Processor-Power` Event 55 no longer triggers `SYS-DISK-IO`, and decoded Windows BugCheck Stop Codes (including `BugcheckCode=0` vs specific driver/hardware stop codes), faulting modules, OOM victims, and storage device paths directly into findings.
 
 ## 0.1.0 - 2026-12-31
 
