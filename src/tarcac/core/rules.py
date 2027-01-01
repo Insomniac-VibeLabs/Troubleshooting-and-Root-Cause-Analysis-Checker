@@ -17,6 +17,16 @@ from dataclasses import dataclass
 
 from tarcac.core.models import EvidenceRef, Finding, LogEvent, Severity, SystemSnapshot, clean_text
 
+_CAT_RESOURCE = "Resource Exhaustion"
+_CAT_KERNEL = "Kernel & Hardware"
+_CAT_SERVICES = "Crashes & Services"
+_CAT_UPDATES = "Updates & Packages"
+_CAT_NETWORK = "Network, DNS & TLS"
+_CAT_AUTH = "Auth & Permissions"
+_CAT_APP_DB = "Application & Database"
+_SRC_SNAPSHOT_ID = "system-snapshot"
+_SRC_SNAPSHOT_NAME = "System Snapshot"
+
 # Common Windows BugCheck stop codes -> (symbolic name, specific root-cause meaning)
 BUGCHECK_CODES: dict[int, tuple[str, str]] = {
     0x0: (
@@ -173,7 +183,7 @@ RULES: tuple[Rule, ...] = (
     # --- Kernel, Hardware & Storage ---
     Rule(
         rule_id="SYS-OOM",
-        category="Resource Exhaustion",
+        category=_CAT_RESOURCE,
         title="Out-of-Memory (OOM) killer terminated process",
         severity=Severity.CRITICAL,
         pattern=re.compile(
@@ -188,7 +198,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="SYS-DISK-FULL",
-        category="Resource Exhaustion",
+        category=_CAT_RESOURCE,
         title="Disk space or inode exhaustion (ENOSPC)",
         severity=Severity.CRITICAL,
         pattern=re.compile(
@@ -203,7 +213,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="SYS-KERNEL-CRASH",
-        category="Kernel & Hardware",
+        category=_CAT_KERNEL,
         title="Kernel panic, BSOD/BugCheck, or unexpected power loss",
         severity=Severity.CRITICAL,
         pattern=re.compile(
@@ -221,7 +231,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="SYS-DISK-IO",
-        category="Kernel & Hardware",
+        category=_CAT_KERNEL,
         title="Storage I/O, filesystem corruption, or bad sector error",
         severity=Severity.CRITICAL,
         pattern=re.compile(
@@ -260,7 +270,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="SYS-HARDWARE-THERMAL",
-        category="Kernel & Hardware",
+        category=_CAT_KERNEL,
         title="Hardware MCE/WHEA or CPU thermal throttling detected",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -279,7 +289,7 @@ RULES: tuple[Rule, ...] = (
     # --- Resource Limits ---
     Rule(
         rule_id="RES-FD-LIMIT",
-        category="Resource Exhaustion",
+        category=_CAT_RESOURCE,
         title="Open file descriptor or handle limit reached",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -294,7 +304,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="RES-PORT-IN-USE",
-        category="Resource Exhaustion",
+        category=_CAT_RESOURCE,
         title="Network port already in use or socket bind failure",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -310,7 +320,7 @@ RULES: tuple[Rule, ...] = (
     # --- Crashes & Services ---
     Rule(
         rule_id="SVC-CRASH-LOOP",
-        category="Crashes & Services",
+        category=_CAT_SERVICES,
         title="Service crash, unexpected termination, or restart loop",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -328,7 +338,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="APP-SEGFAULT-CRASH",
-        category="Crashes & Services",
+        category=_CAT_SERVICES,
         title="Application crash, segmentation fault, or unhandled fatal exception",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -352,7 +362,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="APP-MISSING-LIB",
-        category="Crashes & Services",
+        category=_CAT_SERVICES,
         title="Missing shared library, DLL, or runtime dependency",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -368,7 +378,7 @@ RULES: tuple[Rule, ...] = (
     # --- Updates & Packages ---
     Rule(
         rule_id="UPD-PKG-FAIL",
-        category="Updates & Packages",
+        category=_CAT_UPDATES,
         title="OS update or package manager failure",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -390,7 +400,7 @@ RULES: tuple[Rule, ...] = (
     # --- Network, DNS & TLS ---
     Rule(
         rule_id="NET-DNS-FAIL",
-        category="Network, DNS & TLS",
+        category=_CAT_NETWORK,
         title="DNS name resolution failure",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -411,7 +421,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="NET-TLS-CERT",
-        category="Network, DNS & TLS",
+        category=_CAT_NETWORK,
         title="TLS/SSL handshake or certificate verification error",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -429,7 +439,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="NET-CONN-FAIL",
-        category="Network, DNS & TLS",
+        category=_CAT_NETWORK,
         title="Network connection refused, reset, or timed out",
         severity=Severity.WARNING,
         pattern=re.compile(
@@ -445,7 +455,7 @@ RULES: tuple[Rule, ...] = (
     # --- Auth & Permissions ---
     Rule(
         rule_id="AUTH-PERM-DENIED",
-        category="Auth & Permissions",
+        category=_CAT_AUTH,
         title="File, service, or policy permission denied",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -460,7 +470,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="AUTH-LOGIN-FAIL",
-        category="Auth & Permissions",
+        category=_CAT_AUTH,
         title="Authentication or credential failure",
         severity=Severity.WARNING,
         pattern=re.compile(
@@ -481,7 +491,7 @@ RULES: tuple[Rule, ...] = (
     # --- Application, Database & Config ---
     Rule(
         rule_id="APP-DB-ERROR",
-        category="Application & Database",
+        category=_CAT_APP_DB,
         title="Database connection, lock/deadlock, or corruption error",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -497,7 +507,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="APP-CONFIG-ERROR",
-        category="Application & Database",
+        category=_CAT_APP_DB,
         title="Configuration syntax or validation error",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -512,7 +522,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="APP-HTTP-5XX",
-        category="Application & Database",
+        category=_CAT_APP_DB,
         title="HTTP 5xx server error responses",
         severity=Severity.WARNING,
         pattern=re.compile(
@@ -526,7 +536,7 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         rule_id="APP-RUNTIME-TRACEBACK",
-        category="Application & Database",
+        category=_CAT_APP_DB,
         title="Unhandled runtime exception or stack trace",
         severity=Severity.ERROR,
         pattern=re.compile(
@@ -572,7 +582,7 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                 Finding(
                     finding_id=f"SNAP-DISK-{len(findings) + 1}",
                     rule_id="SNAP-DISK-CRITICAL",
-                    category="Resource Exhaustion",
+                    category=_CAT_RESOURCE,
                     title=f"Critically low disk space on {disk.mount}",
                     severity=Severity.CRITICAL,
                     summary=f"Mount '{disk.mount}' is {disk.percent_used:.1f}% full ({disk.free_gb:.2f} GB free of {disk.total_gb:.2f} GB).",
@@ -583,11 +593,11 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                     occurrences=1,
                     first_seen=now,
                     last_seen=now,
-                    affected_sources=("system-snapshot",),
+                    affected_sources=(_SRC_SNAPSHOT_ID,),
                     evidence=(
                         EvidenceRef(
-                            source_id="system-snapshot",
-                            source_name="System Snapshot",
+                            source_id=_SRC_SNAPSHOT_ID,
+                            source_name=_SRC_SNAPSHOT_NAME,
                             line_number=0,
                             timestamp=now,
                             excerpt=f"{disk.mount}: {disk.free_gb:.2f} GB free / {disk.total_gb:.2f} GB ({disk.percent_used:.1f}% used)",
@@ -601,7 +611,7 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
             Finding(
                 finding_id="SNAP-FAILED-SERVICES",
                 rule_id="SNAP-SVC-FAILED",
-                category="Crashes & Services",
+                category=_CAT_SERVICES,
                 title=f"{len(snapshot.failed_services)} system service(s) currently in failed state",
                 severity=Severity.ERROR,
                 summary=f"Failed services reported by host: {joined}",
@@ -612,11 +622,11 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                 occurrences=len(snapshot.failed_services),
                 first_seen=now,
                 last_seen=now,
-                affected_sources=("system-snapshot",),
+                affected_sources=(_SRC_SNAPSHOT_ID,),
                 evidence=(
                     EvidenceRef(
-                        source_id="system-snapshot",
-                        source_name="System Snapshot",
+                        source_id=_SRC_SNAPSHOT_ID,
+                        source_name=_SRC_SNAPSHOT_NAME,
                         line_number=0,
                         timestamp=now,
                         excerpt=f"Failed units: {joined}",
@@ -633,7 +643,7 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
             Finding(
                 finding_id="SNAP-LOW-MEM",
                 rule_id="SNAP-MEM-PRESSURE",
-                category="Resource Exhaustion",
+                category=_CAT_RESOURCE,
                 title="Severe memory pressure (< 8% RAM available)",
                 severity=Severity.WARNING,
                 summary=f"Only {snapshot.memory_available_gb:.2f} GB available out of {snapshot.memory_total_gb:.2f} GB RAM.",
@@ -642,11 +652,11 @@ def _snapshot_findings(snapshot: SystemSnapshot | None) -> list[Finding]:
                 occurrences=1,
                 first_seen=now,
                 last_seen=now,
-                affected_sources=("system-snapshot",),
+                affected_sources=(_SRC_SNAPSHOT_ID,),
                 evidence=(
                     EvidenceRef(
-                        source_id="system-snapshot",
-                        source_name="System Snapshot",
+                        source_id=_SRC_SNAPSHOT_ID,
+                        source_name=_SRC_SNAPSHOT_NAME,
                         line_number=0,
                         timestamp=now,
                         excerpt=f"Available RAM: {snapshot.memory_available_gb:.2f} GB / {snapshot.memory_total_gb:.2f} GB",

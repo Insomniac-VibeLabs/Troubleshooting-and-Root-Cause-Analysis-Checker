@@ -32,9 +32,9 @@ _BRACKET_LEVEL = re.compile(
     r"\b(?P<lvl>CRITICAL|FATAL|PANIC|EMERG|ALERT|ERROR|ERR|FAIL(?:ED|URE)?|WARNING|WARN|NOTICE|INFO|DEBUG|TRACE)\b",
     re.IGNORECASE,
 )
-_EVENT_ID_HINT = re.compile(r"\b(?:Event\s*ID|EventID)\s*[:=#]?\s*(\d{1,6})\b", re.IGNORECASE)
+_EVENT_ID_HINT = re.compile(r"\bEvent\s?ID(?:[:=#]\s*|\s+)(\d{1,6})\b", re.IGNORECASE)
 _CONTINUATION = re.compile(
-    r"^(?:\s{2,}\S|\t\S|\s*(?:Caused by:|Traceback \(most recent call last\):|\.\.\.\s+\d+\s+more|--- End of))"
+    r"^(?:\t+\S| {2,}\S| ?(?:Caused by:|Traceback \(most recent call last\):|\.\.\.\s+\d+\s+more|--- End of))"
 )
 
 _LEVEL_MAP: dict[str, Severity] = {
@@ -238,6 +238,31 @@ def parse_windows_xml(
     return events
 
 
+def _extract_xml_fields(
+    elem: ET.Element, default_program: str
+) -> tuple[str, str, str, str | None, list[str]]:
+    provider = default_program
+    event_id = ""
+    level = "4"
+    ts_raw: str | None = None
+    data_parts: list[str] = []
+    for child in elem.iter():
+        tag = _strip_ns(child.tag)
+        text = child.text.strip() if child.text else ""
+        if tag == "Provider":
+            provider = child.attrib.get("Name") or provider
+        elif tag == "EventID" and text:
+            event_id = text
+        elif tag == "Level" and text:
+            level = text
+        elif tag == "TimeCreated":
+            ts_raw = child.attrib.get("SystemTime") or ts_raw
+        elif tag in ("Data", "Message") and text:
+            key = child.attrib.get("Name", "")
+            data_parts.append(f"{key}={text}" if key else text)
+    return provider, event_id, level, ts_raw, data_parts
+
+
 def _xml_event_to_log_event(
     elem: ET.Element,
     source_id: str,
@@ -247,25 +272,7 @@ def _xml_event_to_log_event(
     *,
     naive_tz: tzinfo | None = None,
 ) -> LogEvent | None:
-    provider = default_program
-    event_id = ""
-    level = "4"
-    ts_raw: str | None = None
-    data_parts: list[str] = []
-    for child in elem.iter():
-        tag = _strip_ns(child.tag)
-        if tag == "Provider" and child.attrib.get("Name"):
-            provider = child.attrib["Name"]
-        elif tag == "EventID" and child.text:
-            event_id = child.text.strip()
-        elif tag == "Level" and child.text:
-            level = child.text.strip()
-        elif tag == "TimeCreated" and child.attrib.get("SystemTime"):
-            ts_raw = child.attrib["SystemTime"]
-        elif tag in ("Data", "Message") and child.text and child.text.strip():
-            key = child.attrib.get("Name", "")
-            val = child.text.strip()
-            data_parts.append(f"{key}={val}" if key else val)
+    provider, event_id, level, ts_raw, data_parts = _extract_xml_fields(elem, default_program)
     message = "; ".join(data_parts) or f"Event {event_id} from {provider}"
     ts, tz_origin = parse_timestamp_with_origin(ts_raw, naive_tz=naive_tz)
     return LogEvent(
@@ -356,6 +363,27 @@ def _merge_continuation(previous: LogEvent, extra_line: str) -> LogEvent:
     )
 
 
+def _ingest_line_into(
+    events: list[LogEvent],
+    raw_line: str,
+    line_no: int,
+    *,
+    source_id: str,
+    source_name: str,
+    program: str,
+    naive_tz: tzinfo | None,
+) -> None:
+    if raw_line.lstrip().startswith("{"):
+        parsed_json = _parse_json_line(raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz)
+        if parsed_json is not None:
+            events.append(parsed_json)
+            return
+    if events and _CONTINUATION.match(raw_line):
+        events[-1] = _merge_continuation(events[-1], raw_line)
+        return
+    events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz))
+
+
 def parse_log_text(
     text: str,
     source_id: str,
@@ -376,19 +404,15 @@ def parse_log_text(
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
             continue
-        if raw_line.lstrip().startswith("{"):
-            parsed_json = _parse_json_line(
-                raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz
-            )
-            if parsed_json is not None:
-                events.append(parsed_json)
-                if len(events) >= MAX_EVENTS_PER_SOURCE:
-                    break
-                continue
-        if events and _CONTINUATION.match(raw_line):
-            events[-1] = _merge_continuation(events[-1], raw_line)
-            continue
-        events.append(_parse_text_line(raw_line, source_id, source_name, line_no, program, naive_tz=naive_tz))
+        _ingest_line_into(
+            events,
+            raw_line,
+            line_no,
+            source_id=source_id,
+            source_name=source_name,
+            program=program,
+            naive_tz=naive_tz,
+        )
         if len(events) >= MAX_EVENTS_PER_SOURCE:
             break
     return events

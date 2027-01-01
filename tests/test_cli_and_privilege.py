@@ -65,3 +65,30 @@ def test_credits_and_notice_attribution() -> None:
     assert "Stephan Busch and Insomniac-VibeLabs" in notice
     for entry in credits.CREDITS:
         assert entry.name.split()[0].rstrip(",") in notice
+
+
+def test_sanitize_cli_path_and_hours_guard(tmp_path: Path) -> None:
+    import sys
+
+    import pytest
+
+    from tarcac.core.discovery import _sanitize_hours
+    from tarcac.paths import sanitize_cli_path
+
+    good = tmp_path / "sample.log"
+    good.write_text("ok\n", "utf-8")
+    assert sanitize_cli_path(good) == good.resolve()
+
+    with pytest.raises(ValueError, match="traversal"):
+        sanitize_cli_path(tmp_path / ".." / "escape.log", allow_missing=True)
+
+    with pytest.raises(ValueError, match="null byte"):
+        sanitize_cli_path(Path("bad\x00path.log"), allow_missing=True)
+
+    if sys.platform != "win32":
+        with pytest.raises(ValueError, match="protected system directory"):
+            sanitize_cli_path(Path("/etc/tarcac-test.out"), allow_missing=True, for_write=True)
+
+    assert _sanitize_hours(-5) == 1
+    assert _sanitize_hours(999999) == 8760
+    assert _sanitize_hours(24) == 24

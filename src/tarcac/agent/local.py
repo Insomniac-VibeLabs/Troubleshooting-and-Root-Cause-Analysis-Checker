@@ -143,6 +143,43 @@ class InvestigationConfig:
     max_steps: int = MAX_STEPS
 
 
+def _build_request(
+    messages: list[dict[str, Any]],
+    model: str,
+    tool_schemas: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"messages": messages, "temperature": 0.2}
+    if tool_schemas is not None:
+        body["tools"] = tool_schemas
+        body["tool_choice"] = "auto"
+    if model:
+        body["model"] = model
+    return body
+
+
+def _execute_tool_calls(
+    tool_calls: list[dict[str, Any]],
+    tools: RcaTools,
+    messages: list[dict[str, Any]],
+    on_progress: Callable[[str], None] | None,
+) -> None:
+    for call in tool_calls[:6]:
+        fn = call.get("function", {})
+        name = str(fn.get("name", ""))
+        args = _parse_args(fn.get("arguments", "{}"))
+        if on_progress:
+            on_progress(f"AI reading via {name}...")
+        output = tools.dispatch(name, args)
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": str(call.get("id", name)),
+                "name": name,
+                "content": output,
+            }
+        )
+
+
 def investigate_session(
     session: Session,
     question: str,
@@ -158,7 +195,6 @@ def investigate_session(
         allow_live_inspection=config.allow_live_inspection,
     )
     send = _build_sender(config, gguf_runner)
-
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": INSTRUCTIONS},
         {
@@ -171,36 +207,12 @@ def investigate_session(
     for step_num in range(1, max(1, min(config.max_steps, MAX_STEPS)) + 1):
         if on_progress:
             on_progress(f"AI investigation step {step_num}...")
-        body: dict[str, Any] = {
-            "messages": messages,
-            "tools": tool_schemas,
-            "tool_choice": "auto",
-            "temperature": 0.2,
-        }
-        if config.model:
-            body["model"] = config.model
-        reply = send(body)
-        choice = _extract_choice(reply)
+        choice = _extract_choice(send(_build_request(messages, config.model, tool_schemas)))
         tool_calls = choice.get("tool_calls") or []
         if not tool_calls:
             return clean_text(str(choice.get("content") or ""), 8000, keep_newlines=True)
         messages.append(choice)
-        for call in tool_calls[:6]:
-            fn = call.get("function", {})
-            name = str(fn.get("name", ""))
-            raw_args = fn.get("arguments", "{}")
-            args = _parse_args(raw_args)
-            if on_progress:
-                on_progress(f"AI reading via {name}...")
-            output = tools.dispatch(name, args)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": str(call.get("id", name)),
-                    "name": name,
-                    "content": output,
-                }
-            )
+        _execute_tool_calls(tool_calls, tools, messages, on_progress)
 
     messages.append(
         {
@@ -211,10 +223,7 @@ def investigate_session(
             ),
         }
     )
-    final_body: dict[str, Any] = {"messages": messages, "temperature": 0.2}
-    if config.model:
-        final_body["model"] = config.model
-    final_choice = _extract_choice(send(final_body))
+    final_choice = _extract_choice(send(_build_request(messages, config.model)))
     return clean_text(str(final_choice.get("content") or ""), 8000, keep_newlines=True)
 
 

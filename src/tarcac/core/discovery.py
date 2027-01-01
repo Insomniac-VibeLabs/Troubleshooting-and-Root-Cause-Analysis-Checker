@@ -16,7 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tarcac import log
@@ -27,6 +27,7 @@ from tarcac.core.redaction import redact_text
 
 _MAX_APP_LOG_FILES = 60
 _MAX_CMD_TIMEOUT = 15
+_MAX_LOOKBACK_HOURS = 8760
 _LINUX_SYSTEM_LOGS = (
     "/var/log/syslog",
     "/var/log/messages",
@@ -49,6 +50,11 @@ _LINUX_APP_LOG_DIRS = (
     "/var/log/supervisor",
 )
 _WINDOWS_EVENT_CHANNELS = ("System", "Application", "Setup", "Security")
+
+
+def _sanitize_hours(hours: int) -> int:
+    """Clamp lookback hours to a safe positive integer range [1, 8760]."""
+    return max(1, min(int(hours), _MAX_LOOKBACK_HOURS))
 
 
 def _run_readonly(cmd: list[str], timeout: int = _MAX_CMD_TIMEOUT) -> subprocess.CompletedProcess[str] | None:
@@ -87,23 +93,27 @@ def _disk_snapshot() -> tuple[DiskUsageInfo, ...]:
     return tuple(disks)
 
 
+def _parse_proc_meminfo(meminfo: str) -> tuple[float | None, float | None]:
+    values: dict[str, int] = {}
+    for line in meminfo.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        parts = v.strip().split()
+        if parts and parts[0].isdigit():
+            values[k] = int(parts[0])
+    total = round(values["MemTotal"] / (1024**2), 2) if "MemTotal" in values else None
+    avail = round(values["MemAvailable"] / (1024**2), 2) if "MemAvailable" in values else None
+    return total, avail
+
+
 def _memory_snapshot() -> tuple[float | None, float | None]:
-    if sys.platform == "linux":
-        try:
-            meminfo = Path("/proc/meminfo").read_text("utf-8", "replace")
-            values: dict[str, int] = {}
-            for line in meminfo.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    parts = v.strip().split()
-                    if parts and parts[0].isdigit():
-                        values[k] = int(parts[0])
-            total = round(values["MemTotal"] / (1024**2), 2) if "MemTotal" in values else None
-            avail = round(values["MemAvailable"] / (1024**2), 2) if "MemAvailable" in values else None
-            return total, avail
-        except OSError:
-            return None, None
-    return _windows_memory_snapshot()
+    if sys.platform != "linux":
+        return _windows_memory_snapshot()
+    try:
+        return _parse_proc_meminfo(Path("/proc/meminfo").read_text("utf-8", "replace"))
+    except OSError:
+        return None, None
 
 
 def _windows_memory_snapshot() -> tuple[float | None, float | None]:
@@ -192,27 +202,38 @@ def discover_installed_software() -> list[SoftwareItem]:
     return _discover_linux_software()
 
 
-def _discover_linux_software() -> list[SoftwareItem]:
-    items: list[SoftwareItem] = []
+def _discover_linux_services() -> list[SoftwareItem]:
     systemctl = shutil.which("systemctl")
-    if systemctl:
-        proc = _run_readonly(
-            [systemctl, "list-units", "--type=service", "--no-legend", "--no-pager", "--plain"]
-        )
-        if proc and proc.returncode == 0:
-            for line in proc.stdout.splitlines()[:80]:
-                parts = line.split()
-                if len(parts) >= 4:
-                    items.append(SoftwareItem(name=parts[0], kind="service", status=parts[3]))
-    dpkg = shutil.which("dpkg-query")
-    if dpkg:
-        proc = _run_readonly([dpkg, "-W", "-f=${Package}\t${Version}\n"])
-        if proc and proc.returncode == 0:
-            for line in proc.stdout.splitlines()[:120]:
-                pkg, _, ver = line.partition("\t")
-                if pkg:
-                    items.append(SoftwareItem(name=pkg, version=ver, kind="package", status="installed"))
+    if not systemctl:
+        return []
+    proc = _run_readonly([systemctl, "list-units", "--type=service", "--no-legend", "--no-pager", "--plain"])
+    if not proc or proc.returncode != 0:
+        return []
+    items: list[SoftwareItem] = []
+    for line in proc.stdout.splitlines()[:80]:
+        parts = line.split()
+        if len(parts) >= 4:
+            items.append(SoftwareItem(name=parts[0], kind="service", status=parts[3]))
     return items
+
+
+def _discover_linux_packages() -> list[SoftwareItem]:
+    dpkg = shutil.which("dpkg-query")
+    if not dpkg:
+        return []
+    proc = _run_readonly([dpkg, "-W", "-f=${Package}\t${Version}\n"])
+    if not proc or proc.returncode != 0:
+        return []
+    items: list[SoftwareItem] = []
+    for line in proc.stdout.splitlines()[:120]:
+        pkg, _, ver = line.partition("\t")
+        if pkg:
+            items.append(SoftwareItem(name=pkg, version=ver, kind="package", status="installed"))
+    return items
+
+
+def _discover_linux_software() -> list[SoftwareItem]:
+    return [*_discover_linux_services(), *_discover_linux_packages()]
 
 
 def _discover_windows_software() -> list[SoftwareItem]:
@@ -267,12 +288,13 @@ def _collect_linux_journal(hours: int) -> tuple[list[IngestedLog], list[AccessGa
     journalctl = shutil.which("journalctl")
     if not journalctl:
         return [], []
+    since_ts = (datetime.now(tz=UTC) - timedelta(hours=_sanitize_hours(hours))).strftime("%Y-%m-%d %H:%M:%S")
     proc = _run_readonly(
         [
             journalctl,
             "--no-pager",
-            "--since",
-            f"{max(1, hours)} hours ago",
+            "--utc",
+            f"--since={since_ts}",
             "-n",
             "4000",
             "-o",
@@ -303,6 +325,39 @@ def _collect_linux_journal(hours: int) -> tuple[list[IngestedLog], list[AccessGa
     return [ingested], []
 
 
+def _collect_linux_app_dir(
+    folder: Path,
+    remaining: int,
+    logs: list[IngestedLog],
+    gaps: list[AccessGap],
+) -> int:
+    if not folder.exists() or remaining <= 0:
+        return 0
+    try:
+        entries = sorted(folder.rglob("*.log"))
+    except PermissionError:
+        gaps.append(
+            AccessGap(
+                target=redact_text(str(folder)),
+                reason="Permission denied listing application log directory.",
+                least_privilege_hint=least_privilege_hint(str(folder)),
+                category="application",
+            )
+        )
+        return 0
+    added = 0
+    for file_path in entries:
+        if added >= remaining:
+            break
+        if file_path.is_symlink() or not file_path.is_file():
+            continue
+        added += 1
+        got, got_gaps = ingest_file(file_path, kind="application", software=file_path.parent.name)
+        logs.extend(got)
+        gaps.extend(got_gaps)
+    return added
+
+
 def _collect_linux_files() -> tuple[list[IngestedLog], list[AccessGap]]:
     logs: list[IngestedLog] = []
     gaps: list[AccessGap] = []
@@ -316,36 +371,13 @@ def _collect_linux_files() -> tuple[list[IngestedLog], list[AccessGap]]:
 
     app_dirs = [Path(d) for d in _LINUX_APP_LOG_DIRS]
     home = Path.home()
-    for rel in (".local/state", ".local/share", ".cache"):
-        base = home / rel
-        if base.is_dir():
-            app_dirs.append(base)
+    app_dirs.extend(home / rel for rel in (".local/state", ".local/share", ".cache") if (home / rel).is_dir())
 
     collected = 0
     for folder in app_dirs:
-        if not folder.exists():
-            continue
-        try:
-            entries = sorted(folder.rglob("*.log"))
-        except PermissionError:
-            gaps.append(
-                AccessGap(
-                    target=redact_text(str(folder)),
-                    reason="Permission denied listing application log directory.",
-                    least_privilege_hint=least_privilege_hint(str(folder)),
-                    category="application",
-                )
-            )
-            continue
-        for file_path in entries:
-            if collected >= _MAX_APP_LOG_FILES:
-                break
-            if file_path.is_symlink() or not file_path.is_file():
-                continue
-            collected += 1
-            got, got_gaps = ingest_file(file_path, kind="application", software=file_path.parent.name)
-            logs.extend(got)
-            gaps.extend(got_gaps)
+        if collected >= _MAX_APP_LOG_FILES:
+            break
+        collected += _collect_linux_app_dir(folder, _MAX_APP_LOG_FILES - collected, logs, gaps)
     return logs, gaps
 
 
@@ -355,7 +387,7 @@ def _collect_windows_event_logs(hours: int) -> tuple[list[IngestedLog], list[Acc
         return [], []
     logs: list[IngestedLog] = []
     gaps: list[AccessGap] = []
-    ms = max(1, hours) * 3_600_000
+    ms = _sanitize_hours(hours) * 3_600_000
     xpath = f"*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]"
     for channel in _WINDOWS_EVENT_CHANNELS:
         proc = _run_readonly(
@@ -389,6 +421,37 @@ def _collect_windows_event_logs(hours: int) -> tuple[list[IngestedLog], list[Acc
     return logs, gaps
 
 
+def _collect_windows_folder_logs(
+    folder: Path,
+    remaining: int,
+    logs: list[IngestedLog],
+    gaps: list[AccessGap],
+) -> int:
+    added = 0
+    try:
+        candidates = sorted(folder.glob("*.log"))[:5]
+    except PermissionError:
+        gaps.append(
+            AccessGap(
+                target=redact_text(str(folder)),
+                reason="Permission denied reading Windows application log folder.",
+                least_privilege_hint=least_privilege_hint(str(folder)),
+                category="application",
+            )
+        )
+        return 0
+    for log_file in candidates:
+        if added >= remaining:
+            break
+        if log_file.is_symlink() or not log_file.is_file():
+            continue
+        added += 1
+        got, got_gaps = ingest_file(log_file, kind="application", software=folder.name)
+        logs.extend(got)
+        gaps.extend(got_gaps)
+    return added
+
+
 def _collect_windows_app_logs() -> tuple[list[IngestedLog], list[AccessGap]]:
     logs: list[IngestedLog] = []
     gaps: list[AccessGap] = []
@@ -405,25 +468,7 @@ def _collect_windows_app_logs() -> tuple[list[IngestedLog], list[AccessGap]]:
         for folder in _iter_shallow_dirs(root, max_depth=2):
             if collected >= _MAX_APP_LOG_FILES:
                 break
-            try:
-                for log_file in sorted(folder.glob("*.log"))[:5]:
-                    if collected >= _MAX_APP_LOG_FILES:
-                        break
-                    if log_file.is_symlink() or not log_file.is_file():
-                        continue
-                    collected += 1
-                    got, got_gaps = ingest_file(log_file, kind="application", software=folder.name)
-                    logs.extend(got)
-                    gaps.extend(got_gaps)
-            except PermissionError:
-                gaps.append(
-                    AccessGap(
-                        target=redact_text(str(folder)),
-                        reason="Permission denied reading Windows application log folder.",
-                        least_privilege_hint=least_privilege_hint(str(folder)),
-                        category="application",
-                    )
-                )
+            collected += _collect_windows_folder_logs(folder, _MAX_APP_LOG_FILES - collected, logs, gaps)
     return logs, gaps
 
 

@@ -28,7 +28,7 @@ struct engine {
     common_params params;
     server_context context;
     server_routes routes{params, context};
-    std::thread loop;
+    std::jthread loop;
 };
 
 struct runner_state {
@@ -50,7 +50,7 @@ const char * store_reply(std::string text) {
 } // namespace
 
 TARCAC_API int tarcac_llm_init(const char * backend_dir, int /*use_gpu*/) {
-    std::lock_guard<std::mutex> lock(state().guard);
+    std::scoped_lock lock(state().guard);
     if (backend_dir != nullptr && backend_dir[0] != '\0') {
         ggml_backend_load_all_from_path(backend_dir);
     } else {
@@ -61,7 +61,7 @@ TARCAC_API int tarcac_llm_init(const char * backend_dir, int /*use_gpu*/) {
 }
 
 TARCAC_API const char * tarcac_llm_load(int argc, char ** argv) {
-    std::lock_guard<std::mutex> lock(state().guard);
+    std::scoped_lock lock(state().guard);
     auto next = std::make_unique<engine>();
     if (!common_params_parse(argc, argv, next->params, LLAMA_EXAMPLE_SERVER)) {
         return store_reply(R"({"error":"Invalid llama.cpp options."})");
@@ -69,13 +69,13 @@ TARCAC_API const char * tarcac_llm_load(int argc, char ** argv) {
     if (!next->context.load_model(next->params)) {
         return store_reply(R"({"error":"Could not load GGUF model file."})");
     }
-    next->loop = std::thread([ptr = next.get()]() { ptr->context.start_loop(); });
+    next->loop = std::jthread([ptr = next.get()]() { ptr->context.start_loop(); });
     state().current = std::move(next);
     return store_reply(R"({"status":"loaded"})");
 }
 
 TARCAC_API const char * tarcac_llm_complete(const char * request_json) {
-    std::lock_guard<std::mutex> lock(state().guard);
+    std::scoped_lock lock(state().guard);
     if (!state().current || request_json == nullptr) {
         return store_reply(R"({"error":"No model is currently loaded."})");
     }

@@ -301,41 +301,59 @@ class Session:
         if self.snapshot:
             lines.extend(self._markdown_snapshot())
         lines.extend(self._markdown_findings())
-        if self.findings:
-            top_pivot = self.pivot_finding(self.findings[0].finding_id)
-            if top_pivot and top_pivot.nodes:
-                lines.extend(
-                    ["", "## Primary Story Graph", top_pivot.why_summary, "", top_pivot.to_mermaid()]
-                )
-        if self.timeline:
-            lines.extend(["", "## Correlated Incident Timeline"])
-            for cluster in self.timeline[:10]:
-                lines.append(
-                    f"- **{cluster.cluster_id}** [{cluster.severity.value.upper()}] "
-                    f"({cluster.start_time} -> {cluster.end_time}): {cluster.cascade_summary}"
-                )
-                lines.append(
-                    f"  - Earliest trigger (`{cluster.trigger_event.source_name}:{cluster.trigger_event.line_number}`): "
-                    f"`{cluster.trigger_event.excerpt}`"
-                )
-        if self.rca_hypotheses:
-            lines.extend(["", "## AI Root Cause Analysis"])
-            for rca in self.rca_hypotheses:
-                lines.extend(
-                    [
-                        f"### {rca.author} (confidence: {rca.confidence})",
-                        rca.root_cause,
-                        *(f"- Evidence: {e}" for e in rca.evidence_chain),
-                        *(f"- Recommended action: {a}" for a in rca.recommended_actions),
-                        *(f"- Uncertainty: {u}" for u in rca.uncertainties),
-                    ]
-                )
-        if self.access_gaps:
-            lines.extend(["", "## Skipped Sources (Least Privilege)"])
-            for gap in self.access_gaps[:25]:
-                lines.append(f"- `{gap.target}`: {gap.reason} — *{gap.least_privilege_hint}*")
+        lines.extend(self._markdown_story_graph())
+        lines.extend(self._markdown_timeline())
+        lines.extend(self._markdown_rca())
+        lines.extend(self._markdown_gaps())
         text = "\n".join(lines) + "\n"
         return redact_text(text) if redact else text
+
+    def _markdown_story_graph(self) -> list[str]:
+        if not self.findings:
+            return []
+        top_pivot = self.pivot_finding(self.findings[0].finding_id)
+        if not top_pivot or not top_pivot.nodes:
+            return []
+        return ["", "## Primary Story Graph", top_pivot.why_summary, "", top_pivot.to_mermaid()]
+
+    def _markdown_timeline(self) -> list[str]:
+        if not self.timeline:
+            return []
+        out = ["", "## Correlated Incident Timeline"]
+        for cluster in self.timeline[:10]:
+            out.append(
+                f"- **{cluster.cluster_id}** [{cluster.severity.value.upper()}] "
+                f"({cluster.start_time} -> {cluster.end_time}): {cluster.cascade_summary}"
+            )
+            out.append(
+                f"  - Earliest trigger (`{cluster.trigger_event.source_name}:{cluster.trigger_event.line_number}`): "
+                f"`{cluster.trigger_event.excerpt}`"
+            )
+        return out
+
+    def _markdown_rca(self) -> list[str]:
+        if not self.rca_hypotheses:
+            return []
+        out = ["", "## AI Root Cause Analysis"]
+        for rca in self.rca_hypotheses:
+            out.extend(
+                [
+                    f"### {rca.author} (confidence: {rca.confidence})",
+                    rca.root_cause,
+                    *(f"- Evidence: {e}" for e in rca.evidence_chain),
+                    *(f"- Recommended action: {a}" for a in rca.recommended_actions),
+                    *(f"- Uncertainty: {u}" for u in rca.uncertainties),
+                ]
+            )
+        return out
+
+    def _markdown_gaps(self) -> list[str]:
+        if not self.access_gaps:
+            return []
+        out = ["", "## Skipped Sources (Least Privilege)"]
+        for gap in self.access_gaps[:25]:
+            out.append(f"- `{gap.target}`: {gap.reason} — *{gap.least_privilege_hint}*")
+        return out
 
     def _markdown_snapshot(self) -> list[str]:
         assert self.snapshot is not None
@@ -388,6 +406,12 @@ def _prep_line(line: str, redact: bool) -> str:
 
 def create_collection_bundle(output_path: Path, hours: int = 24) -> Path:
     """Collect live system and application logs (read-only) into a portable ZIP bundle."""
+    from tarcac.paths import sanitize_cli_path
+
+    try:
+        safe_output = sanitize_cli_path(output_path, allow_missing=True, for_write=True)
+    except ValueError as exc:
+        raise log.Explained(str(exc)) from exc
     session = Session()
     session.scan_live(hours=hours)
     items: list[tuple[str, str]] = [
@@ -397,7 +421,7 @@ def create_collection_bundle(output_path: Path, hours: int = 24) -> Path:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", item.source.name)[:80] or source_id
         folder = item.source.kind or "logs"
         items.append((f"logs/{folder}/{source_id}-{safe_name}", "\n".join(item.raw_lines)))
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(build_bundle_bytes(items))
+    safe_output.parent.mkdir(parents=True, exist_ok=True)
+    safe_output.write_bytes(build_bundle_bytes(items))
     log.note("collect", f"Wrote read-only log bundle ({len(items)} files)")
-    return output_path
+    return safe_output

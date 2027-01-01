@@ -15,6 +15,18 @@ from tarcac.agent import server as mcp_server
 from tarcac.core import privilege, redaction
 from tarcac.core.intake import ingest_raw_text
 from tarcac.core.session import Session, create_collection_bundle
+from tarcac.paths import sanitize_cli_path
+
+
+def _safe_cli_path(raw: Path, *, allow_missing: bool = False, for_write: bool = False) -> Path:
+    try:
+        return sanitize_cli_path(raw, allow_missing=allow_missing, for_write=for_write)
+    except (OSError, ValueError) as exc:
+        raise log.Explained(str(exc)) from exc
+
+
+def _safe_hours(raw_hours: int) -> int:
+    return max(1, min(int(raw_hours), 8760))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -92,9 +104,10 @@ def _emit_report(session: Session, *, as_json: bool, out: Path | None, redact: b
         else session.export_markdown(redact=redact)
     )
     if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, "utf-8")
-        print(f"Wrote TARCAC report to {out}")
+        safe_out = _safe_cli_path(out, allow_missing=True, for_write=True)
+        safe_out.parent.mkdir(parents=True, exist_ok=True)
+        safe_out.write_text(text, "utf-8")
+        print(f"Wrote TARCAC report to {safe_out}")
     else:
         print(text, end="")
     return 0
@@ -157,14 +170,16 @@ def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command == "selftest":
         return _run_selftest()
     if args.command == "collect":
-        out = create_collection_bundle(args.out, hours=args.hours)
+        safe_out = _safe_cli_path(args.out, allow_missing=True, for_write=True)
+        out = create_collection_bundle(safe_out, hours=_safe_hours(args.hours))
         print(f"Collected read-only log bundle: {out}")
         return 0
     session = Session()
     if args.command == "scan":
-        session.scan_live(hours=args.hours)
+        session.scan_live(hours=_safe_hours(args.hours))
     else:
-        session.add_paths(args.paths)
+        safe_paths = [_safe_cli_path(p, allow_missing=True) for p in args.paths]
+        session.add_paths(safe_paths)
     _apply_time_args(session, args)
     return _emit_report(session, as_json=args.as_json, out=args.out, redact=not args.no_redact)
 
@@ -184,6 +199,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     finally:
         diag_path = getattr(args, "diagnostic_log", None)
         if diag_path:
-            diag_path.parent.mkdir(parents=True, exist_ok=True)
-            diag_path.write_text(log.written(), "utf-8")
+            safe_diag = _safe_cli_path(diag_path, allow_missing=True, for_write=True)
+            safe_diag.parent.mkdir(parents=True, exist_ok=True)
+            safe_diag.write_text(log.written(), "utf-8")
     return exit_code

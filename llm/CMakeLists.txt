@@ -48,6 +48,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(llama)
 
 add_library(tarcac-llm SHARED tarcac_llm.cpp)
+target_compile_features(tarcac-llm PRIVATE cxx_std_20)
 target_include_directories(tarcac-llm PRIVATE "${llama_SOURCE_DIR}/tools/server" "${llama_SOURCE_DIR}/tools/mtmd")
 target_link_libraries(tarcac-llm PRIVATE server-context llama-common llama cpp-httplib)
 set_target_properties(tarcac-llm PROPERTIES CXX_VISIBILITY_PRESET hidden PREFIX "")

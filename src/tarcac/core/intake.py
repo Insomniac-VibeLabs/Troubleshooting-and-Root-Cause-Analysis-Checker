@@ -23,6 +23,7 @@ from tarcac.core.models import AccessGap, LogEvent, LogSource
 from tarcac.core.parsers import parse_json_array, parse_log_text
 from tarcac.core.privilege import least_privilege_hint
 from tarcac.core.redaction import redact_text
+from tarcac.paths import sanitize_cli_path
 
 MAX_BYTES_PER_FILE = 4 * 1024 * 1024  # 4 MiB tail read per log file
 MAX_ARCHIVE_FILES = 150
@@ -71,10 +72,11 @@ def _is_safe_member_name(name: str) -> bool:
 
 def read_tail_bytes(path: Path, max_bytes: int = MAX_BYTES_PER_FILE) -> tuple[bytes, int, bool]:
     """Read up to ``max_bytes`` from the end of ``path`` without loading a giant file."""
-    size = path.stat().st_size
+    safe_path = sanitize_cli_path(path)
+    size = safe_path.stat().st_size
     if size <= max_bytes:
-        return path.read_bytes(), size, False
-    with path.open("rb") as handle:
+        return safe_path.read_bytes(), size, False
+    with safe_path.open("rb") as handle:
         handle.seek(size - max_bytes)
         data = handle.read(max_bytes)
     newline = data.find(b"\n")
@@ -197,7 +199,7 @@ def _ingest_plain_file(
                 category=kind,
             )
         ]
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         log.failed("intake", f"Reading {path.name}", exc)
         return [], []
     if b"\x00" in data[:1024] and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -248,7 +250,8 @@ def _ingest_gzip(
     software: str,
 ) -> tuple[list[IngestedLog], list[AccessGap]]:
     try:
-        with gzip.open(path, "rb") as gz:
+        safe_path = sanitize_cli_path(path)
+        with gzip.open(safe_path, "rb") as gz:
             data = gz.read(MAX_BYTES_PER_FILE + 1)
     except PermissionError:
         return [], [
@@ -259,7 +262,7 @@ def _ingest_gzip(
                 category=kind,
             )
         ]
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         log.failed("intake", f"Reading gzip {path.name}", exc)
         return [], []
     truncated = len(data) > MAX_BYTES_PER_FILE
@@ -282,7 +285,8 @@ def _ingest_zip(path: Path, *, kind: str) -> tuple[list[IngestedLog], list[Acces
     results: list[IngestedLog] = []
     total_read = 0
     try:
-        with zipfile.ZipFile(path) as archive:
+        safe_path = sanitize_cli_path(path)
+        with zipfile.ZipFile(safe_path) as archive:
             for info in archive.infolist():
                 if info.is_dir() or not _is_safe_member_name(info.filename):
                     continue
@@ -309,7 +313,7 @@ def _ingest_zip(path: Path, *, kind: str) -> tuple[list[IngestedLog], list[Acces
                         truncated=truncated,
                     )
                 )
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
         log.failed("intake", f"Opening zip archive {path.name}", exc)
         raise log.Explained(
             f"Could not open ZIP archive '{path.name}'.",
@@ -318,48 +322,81 @@ def _ingest_zip(path: Path, *, kind: str) -> tuple[list[IngestedLog], list[Acces
     return results, []
 
 
+def _read_tar_member(
+    archive: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    archive_name: str,
+    kind: str,
+) -> tuple[IngestedLog | None, int]:
+    if not member.isfile() or member.issym() or member.islnk() or not _is_safe_member_name(member.name):
+        return None, 0
+    extracted = archive.extractfile(member)
+    if extracted is None:
+        return None, 0
+    raw = extracted.read(MAX_BYTES_PER_FILE + 1)
+    truncated = len(raw) > MAX_BYTES_PER_FILE
+    if truncated:
+        raw = raw[:MAX_BYTES_PER_FILE]
+    if b"\x00" in raw[:1024] and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return None, len(raw)
+    ingested = _ingest_text(
+        _decode_bytes(raw),
+        name=Path(member.name).name,
+        origin=f"{archive_name}!{member.name}",
+        kind=kind,
+        software=Path(member.name).parent.name,
+        bytes_read=len(raw),
+        total_bytes=member.size,
+        truncated=truncated,
+    )
+    return ingested, len(raw)
+
+
 def _ingest_tar(path: Path, *, kind: str) -> tuple[list[IngestedLog], list[AccessGap]]:
     results: list[IngestedLog] = []
     total_read = 0
     try:
-        with tarfile.open(path, "r:*") as archive:
+        safe_path = sanitize_cli_path(path)
+        with tarfile.open(safe_path, "r:*") as archive:
             for member in archive.getmembers():
-                if not member.isfile() or member.issym() or member.islnk():
-                    continue
-                if not _is_safe_member_name(member.name):
-                    continue
                 if len(results) >= MAX_ARCHIVE_FILES or total_read >= MAX_ARCHIVE_TOTAL_BYTES:
                     log.note("intake", f"Archive limit reached for {path.name}")
                     break
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    continue
-                raw = extracted.read(MAX_BYTES_PER_FILE + 1)
-                truncated = len(raw) > MAX_BYTES_PER_FILE
-                if truncated:
-                    raw = raw[:MAX_BYTES_PER_FILE]
-                total_read += len(raw)
-                if b"\x00" in raw[:1024] and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-                    continue
-                results.append(
-                    _ingest_text(
-                        _decode_bytes(raw),
-                        name=Path(member.name).name,
-                        origin=f"{path.name}!{member.name}",
-                        kind=kind,
-                        software=Path(member.name).parent.name,
-                        bytes_read=len(raw),
-                        total_bytes=member.size,
-                        truncated=truncated,
-                    )
-                )
-    except (OSError, tarfile.TarError) as exc:
+                ingested, nbytes = _read_tar_member(archive, member, path.name, kind)
+                total_read += nbytes
+                if ingested is not None:
+                    results.append(ingested)
+    except (OSError, ValueError, tarfile.TarError) as exc:
         log.failed("intake", f"Opening tar archive {path.name}", exc)
         raise log.Explained(
             f"Could not open tar archive '{path.name}'.",
             f"Bad or unreadable tar archive ({type(exc).__name__})",
         ) from exc
     return results, []
+
+
+def _ingest_directory(
+    target: Path,
+    kind: str,
+    remaining: int,
+) -> tuple[list[IngestedLog], list[AccessGap], int]:
+    ingested: list[IngestedLog] = []
+    gaps: list[AccessGap] = []
+    added = 0
+    for candidate in sorted(target.rglob("*")):
+        if added >= remaining:
+            log.note("intake", f"Folder scan cap ({MAX_FOLDER_FILES} files) reached")
+            break
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        ext = candidate.suffix.lower()
+        if ext not in LOG_EXTENSIONS and ext not in ARCHIVE_EXTENSIONS:
+            continue
+        added += 1
+        got, got_gaps = ingest_file(candidate, kind=kind, software=candidate.parent.name)
+        ingested.extend(got)
+        gaps.extend(got_gaps)
+    return ingested, gaps, added
 
 
 def ingest_paths(targets: list[Path], *, kind: str = "uploaded") -> tuple[list[IngestedLog], list[AccessGap]]:
@@ -372,8 +409,12 @@ def ingest_paths(targets: list[Path], *, kind: str = "uploaded") -> tuple[list[I
             got, got_gaps = ingest_file(target, kind=kind)
             ingested.extend(got)
             gaps.extend(got_gaps)
-            continue
-        if not target.is_dir():
+        elif target.is_dir():
+            got, got_gaps, added = _ingest_directory(target, kind, MAX_FOLDER_FILES - files_seen)
+            ingested.extend(got)
+            gaps.extend(got_gaps)
+            files_seen += added
+        else:
             gaps.append(
                 AccessGap(
                     target=redact_text(str(target)),
@@ -382,20 +423,6 @@ def ingest_paths(targets: list[Path], *, kind: str = "uploaded") -> tuple[list[I
                     category=kind,
                 )
             )
-            continue
-        for candidate in sorted(target.rglob("*")):
-            if files_seen >= MAX_FOLDER_FILES:
-                log.note("intake", f"Folder scan cap ({MAX_FOLDER_FILES} files) reached")
-                break
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            ext = candidate.suffix.lower()
-            if ext not in LOG_EXTENSIONS and ext not in ARCHIVE_EXTENSIONS:
-                continue
-            files_seen += 1
-            got, got_gaps = ingest_file(candidate, kind=kind, software=candidate.parent.name)
-            ingested.extend(got)
-            gaps.extend(got_gaps)
     return ingested, gaps
 
 
