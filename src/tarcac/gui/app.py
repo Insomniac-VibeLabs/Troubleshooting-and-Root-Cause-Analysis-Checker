@@ -45,7 +45,14 @@ from tarcac.gui.ai_panel import AiPanel
 from tarcac.gui.feedback import ErrorFeedbackDialog, LogWindow
 from tarcac.gui.overview_pane import OverviewPane
 from tarcac.gui.story_graph import StoryGraphWidget
-from tarcac.gui.theme import app_icon, apply_theme, load_theme_name, mono, save_theme_name
+from tarcac.gui.theme import (
+    app_icon,
+    app_logo_pixmap,
+    apply_theme,
+    load_theme_name,
+    mono,
+    save_theme_name,
+)
 from tarcac.gui.window_bar import NumericTableItem, ScanWindowDialog, TimeWindowBar
 
 _TAB_OVERVIEW = 0
@@ -110,15 +117,25 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
 
-        brand = QLabel("TARCAC")
+        brand_box = QWidget(self)
+        brand_row = QHBoxLayout(brand_box)
+        brand_row.setContentsMargins(4, 0, 12, 0)
+        brand_row.setSpacing(8)
+        logo_pm = app_logo_pixmap(28)
+        if not logo_pm.isNull():
+            logo_lbl = QLabel(brand_box)
+            logo_lbl.setPixmap(logo_pm)
+            logo_lbl.setFixedSize(28, 28)
+            brand_row.addWidget(logo_lbl)
+        brand = QLabel("TARCAC", brand_box)
         brand.setProperty("role", "heading")
-        brand.setContentsMargins(6, 0, 14, 0)
-        bar.addWidget(brand)
+        brand_row.addWidget(brand)
+        bar.addWidget(brand_box)
 
-        self._add_action(bar, "Scan This System", self._start_live_scan)
-        self._add_action(bar, "Upload Logs / Archive...", self._upload_files)
+        self._add_action(bar, "Scan System", self._start_live_scan)
+        self._add_action(bar, "Upload Logs...", self._upload_files)
         self._add_action(bar, "Upload Folder...", self._upload_folder)
-        self._add_action(bar, "Scoped Privileged Collect...", self._start_privileged_collect)
+        self._add_action(bar, "Privileged Collect...", self._start_privileged_collect)
         bar.addSeparator()
 
         self.ai_toolbar_btn = QPushButton("Investigate with AI")
@@ -131,11 +148,11 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.ai_toolbar_btn)
 
         bar.addSeparator()
-        self._add_action(bar, "Export Report...", self._export_report)
+        self._add_action(bar, "Export...", self._export_report)
 
         log_act = self._add_action(bar, "Diagnostic Log", self.open_log)
         log_act.setShortcut(QKeySequence("Ctrl+L"))
-        self._add_action(bar, "Switch Theme", self._toggle_theme)
+        self._add_action(bar, "Theme", self._toggle_theme)
         self._add_action(bar, "About", self._show_about)
 
     def _add_action(self, bar: QToolBar, label: str, slot: object) -> QAction:

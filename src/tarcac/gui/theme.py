@@ -156,8 +156,8 @@ QPushButton[role="metric_critical"] {
 QPushButton[role="metric_critical"]:hover {
     background: $hover; border-color: $accent;
 }
-QToolBar { background: $surface; border: none; border-bottom: 1px solid $line; padding: 8px 12px; spacing: 8px; }
-QToolButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 6px 12px; color: $text; }
+QToolBar { background: $surface; border: none; border-bottom: 1px solid $line; padding: 6px 10px; spacing: 4px; }
+QToolButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 9px; color: $text; }
 QToolButton:hover { background: $hover; }
 QToolButton:focus { border-color: $accent; }
 QPushButton {
@@ -262,16 +262,27 @@ def apply_theme(app: QApplication, name: str = "dark") -> Theme:
     return theme
 
 
-def app_icon() -> QIcon:
+def app_logo_pixmap(size: int = 28) -> QPixmap:
+    """Render TARCAC's SVG icon into a crisp HiDPI QPixmap sized to ``size`` logical pixels."""
     svg = paths.icons_dir() / "logo.svg"
     if not svg.is_file():
-        return QIcon()
+        return QPixmap()
     renderer = QSvgRenderer(str(svg))
     if not renderer.isValid():
-        return QIcon()
-    pixmap = QPixmap(128, 128)
+        return QPixmap()
+    scale = 2
+    px = size * scale
+    pixmap = QPixmap(px, px)
     pixmap.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     renderer.render(painter)
     painter.end()
-    return QIcon(pixmap)
+    pixmap.setDevicePixelRatio(scale)
+    return pixmap
+
+
+def app_icon() -> QIcon:
+    pixmap = app_logo_pixmap(64)
+    return QIcon(pixmap) if not pixmap.isNull() else QIcon()
