@@ -73,7 +73,7 @@ class OverviewPane(QWidget):
     ai_finding_requested = Signal(str)  # finding_id
     ai_raw_requested = Signal()
     open_story_tab = Signal()
-    open_sources_tab = Signal(int)  # 0=sources, 2=gaps
+    open_sources_tab = Signal(int)  # sub-tab index for sources or access gaps
 
     def __init__(self, session: Session, parent: QWidget | None = None):
         super().__init__(parent)

@@ -213,12 +213,15 @@ class AiPanel(QWidget):
         card_layout.addLayout(self._build_mcp_row())
         return card
 
+    def _is_local_gguf(self) -> bool:
+        return self.mode_combo.currentText().startswith("Load local")
+
     def focus_with_prompt(self, prompt: str) -> None:
         """Pre-fill a targeted raw-data RCA prompt and focus the Run button."""
         self.prompt_edit.setText(prompt)
         self.prompt_edit.setFocus()
         has_model = bool(self.model_combo.currentText().strip()) or (
-            self.mode_combo.currentText().startswith("Load local") and bool(self.address_edit.text().strip())
+            self._is_local_gguf() and bool(self.address_edit.text().strip())
         )
         if has_model and (self._session.ingested or self._session.snapshot):
             self._run_investigation()
@@ -228,7 +231,7 @@ class AiPanel(QWidget):
         )
 
     def _on_mode_changed(self, text: str) -> None:
-        is_gguf = text.startswith("Load local")
+        is_gguf = self._is_local_gguf()
         self.browse_gguf_btn.setVisible(is_gguf)
         self.refresh_btn.setVisible(not is_gguf)
         self.api_key_edit.setVisible(not is_gguf)
@@ -281,7 +284,7 @@ class AiPanel(QWidget):
         if not self._session.ingested and not self._session.snapshot:
             self.status_lbl.setText("Collect system logs or upload logs first.")
             return
-        is_gguf = self.mode_combo.currentText().startswith("Load local")
+        is_gguf = self._is_local_gguf()
         config: Any
         live_ok = self.allow_live_check.isChecked()
         raw_ok = self.raw_data_check.isChecked()
