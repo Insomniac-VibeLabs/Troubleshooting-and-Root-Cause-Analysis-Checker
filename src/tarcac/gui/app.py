@@ -107,6 +107,28 @@ class MainWindow(QMainWindow):
         self._selected_story_node: StoryNode | None = None
         self._current_pivot: PivotReport | None = None
 
+        self.ai_toolbar_btn = QPushButton("Investigate with AI")
+        self.priv_banner = QLabel("")
+        self.time_bar = TimeWindowBar(self)
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.tabs = QTabWidget()
+        self.overview_pane = OverviewPane(self.session, self)
+        self.ai_panel = AiPanel(self.session, self.show_error, self._refresh_views, self)
+        self.why_banner = QLabel(
+            "Select any problem in Overview and click 'Pivot & Open Story Graph' (or pick a cluster below) "
+            "to trace preceding causes and cascading symptoms across all logs."
+        )
+        self.story_graph = StoryGraphWidget(self._theme_name, self)
+        self.timeline_table = QTableWidget(0, 5)
+        self.timeline_detail = QPlainTextEdit()
+        self.sources_sub = QTabWidget()
+        self.sources_table = QTableWidget(0, 6)
+        self.software_table = QTableWidget(0, 4)
+        self.gaps_table = QTableWidget(0, 3)
+        self.search_input = QLineEdit()
+        self.regex_check = QCheckBox("Regex")
+        self.search_results = QPlainTextEdit()
+
         self._build_toolbar()
         self._build_body()
         self._refresh_privilege_banner()
@@ -138,7 +160,6 @@ class MainWindow(QMainWindow):
         self._add_action(bar, "Privileged Collect...", self._start_privileged_collect)
         bar.addSeparator()
 
-        self.ai_toolbar_btn = QPushButton("Investigate with AI")
         self.ai_toolbar_btn.setProperty("role", "ai")
         self.ai_toolbar_btn.setCheckable(True)
         self.ai_toolbar_btn.setToolTip(
@@ -167,19 +188,13 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(12, 8, 12, 8)
         root.setSpacing(8)
 
-        self.priv_banner = QLabel("")
         self.priv_banner.setWordWrap(True)
         root.addWidget(self.priv_banner)
 
-        self.time_bar = TimeWindowBar(self)
         self.time_bar.window_changed.connect(self._on_window_changed)
         self.time_bar.timezone_changed.connect(self._on_tz_changed)
         root.addWidget(self.time_bar)
 
-        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        self.tabs = QTabWidget()
-        self.overview_pane = OverviewPane(self.session, self)
         self.overview_pane.pivot_requested.connect(self._pivot_finding_id)
         self.overview_pane.raw_log_requested.connect(self._jump_to_log_line)
         self.overview_pane.ai_finding_requested.connect(self._ask_ai_finding)
@@ -192,7 +207,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_explorer_tab(), "Log Explorer")
         self.main_splitter.addWidget(self.tabs)
 
-        self.ai_panel = AiPanel(self.session, self.show_error, self._refresh_views, self)
         self.ai_panel.close_requested.connect(lambda: self.ai_toolbar_btn.setChecked(False))
         self.ai_panel.setVisible(False)
         self.main_splitter.addWidget(self.ai_panel)
@@ -207,16 +221,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
-        self.why_banner = QLabel(
-            "Select any problem in Overview and click 'Pivot & Open Story Graph' (or pick a cluster below) "
-            "to trace preceding causes and cascading symptoms across all logs."
-        )
         self.why_banner.setWordWrap(True)
         self.why_banner.setProperty("role", "caution")
         layout.addWidget(self.why_banner)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
-        self.story_graph = StoryGraphWidget(self._theme_name, self)
         self.story_graph.node_selected.connect(self._on_story_node_selected)
         splitter.addWidget(self.story_graph)
 
@@ -225,21 +234,20 @@ class MainWindow(QMainWindow):
         b_layout.setContentsMargins(0, 0, 0, 0)
 
         node_actions = QHBoxLayout()
-        self.repivot_btn = QPushButton("Re-Pivot on Selected Node")
-        self.repivot_btn.clicked.connect(self._repivot_selected_node)
-        self.jump_log_btn = QPushButton("Inspect Node in Log Explorer")
-        self.jump_log_btn.clicked.connect(self._jump_selected_node_to_log)
-        self.ai_story_btn = QPushButton("Ask AI About This Chain")
-        self.ai_story_btn.setProperty("role", "ai")
-        self.ai_story_btn.clicked.connect(self._ask_ai_story)
-        node_actions.addWidget(self.repivot_btn)
-        node_actions.addWidget(self.jump_log_btn)
-        node_actions.addWidget(self.ai_story_btn)
+        repivot_btn = QPushButton("Re-Pivot on Selected Node")
+        repivot_btn.clicked.connect(self._repivot_selected_node)
+        jump_log_btn = QPushButton("Inspect Node in Log Explorer")
+        jump_log_btn.clicked.connect(self._jump_selected_node_to_log)
+        ai_story_btn = QPushButton("Ask AI About This Chain")
+        ai_story_btn.setProperty("role", "ai")
+        ai_story_btn.clicked.connect(self._ask_ai_story)
+        node_actions.addWidget(repivot_btn)
+        node_actions.addWidget(jump_log_btn)
+        node_actions.addWidget(ai_story_btn)
         node_actions.addStretch(1)
         b_layout.addLayout(node_actions)
 
         sub_split = QSplitter(Qt.Orientation.Horizontal)
-        self.timeline_table = QTableWidget(0, 5)
         self.timeline_table.setHorizontalHeaderLabels(
             ["Cluster", "Severity", "Start (UTC)", "Events", "Cascade Summary"]
         )
@@ -250,7 +258,6 @@ class MainWindow(QMainWindow):
         self.timeline_table.itemSelectionChanged.connect(self._show_selected_cluster)
         sub_split.addWidget(self.timeline_table)
 
-        self.timeline_detail = QPlainTextEdit()
         self.timeline_detail.setReadOnly(True)
         self.timeline_detail.setFont(mono(9))
         sub_split.addWidget(self.timeline_detail)
@@ -267,22 +274,18 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 12, 12, 12)
 
-        self.sources_sub = QTabWidget()
-        self.sources_table = QTableWidget(0, 6)
         self.sources_table.setHorizontalHeaderLabels(["ID", "Name", "Kind", "Software", "Events", "Errors"])
         self.sources_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.sources_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.sources_table.setSortingEnabled(True)
         self.sources_sub.addTab(self.sources_table, "Ingested Log Sources")
 
-        self.software_table = QTableWidget(0, 4)
         self.software_table.setHorizontalHeaderLabels(["Name", "Version", "Kind", "Status"])
         self.software_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.software_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.software_table.setSortingEnabled(True)
-        self.sources_sub.addTab(self.software_table, "Installed Software & Services")
+        self.sources_sub.addTab(self.software_table, "Installed Software && Services")
 
-        self.gaps_table = QTableWidget(0, 3)
         self.gaps_table.setHorizontalHeaderLabels(["Target", "Reason", "Least-Privilege Recommendation"])
         self.gaps_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.gaps_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -298,10 +301,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
 
         bar = QHBoxLayout()
-        self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search across all collected raw logs (text or regex)...")
         self.search_input.returnPressed.connect(self._run_search)
-        self.regex_check = QCheckBox("Regex")
         search_btn = QPushButton("Search")
         search_btn.setProperty("role", "primary")
         search_btn.clicked.connect(self._run_search)
@@ -310,7 +311,6 @@ class MainWindow(QMainWindow):
         bar.addWidget(search_btn)
         layout.addLayout(bar)
 
-        self.search_results = QPlainTextEdit()
         self.search_results.setReadOnly(True)
         self.search_results.setFont(mono(10))
         layout.addWidget(self.search_results, 1)

@@ -94,7 +94,8 @@ def test_bugcheck_code_decoding_and_pivot_story_graph() -> None:
     session.ingested[s2.source.source_id] = s2
     session.recompute()
 
-    crash = next(f for f in session.findings if f.rule_id == "SYS-KERNEL-CRASH")
+    crash = next((f for f in session.findings if f.rule_id == "SYS-KERNEL-CRASH"), None)
+    assert crash is not None
     assert "VIDEO_TDR_FAILURE" in crash.likely_cause
 
     pivot = session.pivot_finding(crash.finding_id)

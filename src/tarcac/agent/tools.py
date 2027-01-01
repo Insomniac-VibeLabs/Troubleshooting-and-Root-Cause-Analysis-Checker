@@ -179,8 +179,9 @@ class RcaTools:
             "access_gap_count": len(self._session.access_gaps),
         }
         if not raw_block and self._session.ingested:
-            first_src = next(iter(self._session.ingested.values()))
-            payload["raw_sample_tail"] = [clean_text(line, 260) for line in first_src.raw_lines[-20:]]
+            first_src = next(iter(self._session.ingested.values()), None)
+            if first_src is not None:
+                payload["raw_sample_tail"] = [clean_text(line, 260) for line in first_src.raw_lines[-20:]]
         return _dump(payload)
 
     def list_findings(self, severity: str = "") -> str:

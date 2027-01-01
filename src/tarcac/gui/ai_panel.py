@@ -84,6 +84,26 @@ class AiPanel(QWidget):
         self._gguf_settings = agent_runner.LocalModelSettings.load()
         self._worker: _AiWorker | None = None
 
+        self.mode_combo = QComboBox()
+        self.address_edit = QLineEdit("http://127.0.0.1:11434")
+        self.browse_gguf_btn = QPushButton("Choose .gguf...")
+        self.model_combo = QComboBox()
+        self.refresh_btn = QPushButton("Refresh")
+        self.api_key_edit = QLineEdit()
+        self.allow_remote = QCheckBox("Allow HTTPS")
+        self.raw_data_check = QCheckBox("Feed RAW log events directly to AI (beyond TARCAC rules)")
+        self.allow_live_check = QCheckBox("Allow read-only live host inspection (never modifies configs)")
+        self.prompt_edit = QLineEdit(
+            "Inspect the RAW logs and system state directly (don't rely only on TARCAC's rule hints). "
+            "Explain in plain English what happened, why it happened, what to do next, cite exact lines, and call save_rca."
+        )
+        self.ask_btn = QPushButton("Run AI")
+        self.status_lbl = QLabel("Ready. Pick a model and click Run AI.")
+        self.output = QPlainTextEdit()
+
+        self._assemble_layout()
+
+    def _assemble_layout(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
@@ -109,23 +129,16 @@ class AiPanel(QWidget):
         layout.addWidget(self._build_provider_card())
 
         ask_row = QHBoxLayout()
-        self.prompt_edit = QLineEdit(
-            "Inspect the RAW logs and system state directly (don't rely only on TARCAC's rule hints). "
-            "Explain in plain English what happened, why it happened, what to do next, cite exact lines, and call save_rca."
-        )
         ask_row.addWidget(self.prompt_edit, 1)
-        self.ask_btn = QPushButton("Run AI")
         self.ask_btn.setProperty("role", "ai")
         self.ask_btn.clicked.connect(self._run_investigation)
         ask_row.addWidget(self.ask_btn)
         layout.addLayout(ask_row)
 
-        self.status_lbl = QLabel("Ready. Pick a model and click Run AI.")
         self.status_lbl.setProperty("role", "muted")
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
 
-        self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setFont(mono(10))
         self.output.setPlaceholderText(
@@ -137,13 +150,13 @@ class AiPanel(QWidget):
         ext_row = QHBoxLayout()
         mcp_lbl = QLabel("External MCP (`tarcac agent`):")
         mcp_lbl.setProperty("role", "muted")
-        self.share_mcp_btn = QPushButton("Share Redacted Session")
-        self.share_mcp_btn.clicked.connect(self._share_mcp)
-        self.clear_mcp_btn = QPushButton("Revoke")
-        self.clear_mcp_btn.clicked.connect(self._clear_mcp)
+        share_mcp_btn = QPushButton("Share Redacted Session")
+        share_mcp_btn.clicked.connect(self._share_mcp)
+        clear_mcp_btn = QPushButton("Revoke")
+        clear_mcp_btn.clicked.connect(self._clear_mcp)
         ext_row.addWidget(mcp_lbl)
-        ext_row.addWidget(self.share_mcp_btn)
-        ext_row.addWidget(self.clear_mcp_btn)
+        ext_row.addWidget(share_mcp_btn)
+        ext_row.addWidget(clear_mcp_btn)
         ext_row.addStretch(1)
         return ext_row
 
@@ -155,7 +168,6 @@ class AiPanel(QWidget):
 
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Provider:"))
-        self.mode_combo = QComboBox()
         self.mode_combo.addItems(
             [
                 "Ollama (local)",
@@ -168,11 +180,9 @@ class AiPanel(QWidget):
         self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
         row1.addWidget(self.mode_combo, 1)
 
-        self.address_edit = QLineEdit("http://127.0.0.1:11434")
         self.address_edit.setPlaceholderText("http://127.0.0.1:11434 or https://...")
         row1.addWidget(self.address_edit, 2)
 
-        self.browse_gguf_btn = QPushButton("Choose .gguf...")
         self.browse_gguf_btn.clicked.connect(self._choose_gguf)
         self.browse_gguf_btn.setVisible(False)
         row1.addWidget(self.browse_gguf_btn)
@@ -180,32 +190,26 @@ class AiPanel(QWidget):
 
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Model:"))
-        self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.setPlaceholderText("e.g. qwen2.5:14b or llama3.1")
         row2.addWidget(self.model_combo, 2)
 
-        self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self._refresh_models)
         row2.addWidget(self.refresh_btn)
 
-        self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("API key (OS keyring)")
         row2.addWidget(self.api_key_edit, 1)
 
-        self.allow_remote = QCheckBox("Allow HTTPS")
         row2.addWidget(self.allow_remote)
         card_layout.addLayout(row2)
 
-        self.raw_data_check = QCheckBox("Feed RAW log events directly to AI (beyond TARCAC rules)")
         self.raw_data_check.setToolTip(
             "Give the AI direct access to raw collected log events and log tails, not just TARCAC's built-in rule guesses."
         )
         self.raw_data_check.setChecked(True)
         card_layout.addWidget(self.raw_data_check)
 
-        self.allow_live_check = QCheckBox("Allow read-only live host inspection (never modifies configs)")
         self.allow_live_check.setToolTip(
             "Permits strictly read-only inspection of crash dumps, disk SMART health, recent updates, loaded drivers, network state, and allowlisted log files."
         )

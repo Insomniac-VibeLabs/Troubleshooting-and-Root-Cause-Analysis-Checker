@@ -81,13 +81,27 @@ class OverviewPane(QWidget):
         self._active_brief: HumanFindingBrief | None = None
         self._cards: dict[str, ClickableMetricCard] = {}
 
+        self.health_banner = QLabel("")
+        self.sev_filter = QComboBox()
+        self.search_edit = QLineEdit()
+        self.table = QTableWidget(0, 4)
+        self.sev_badge = QLabel("READY")
+        self.headline_lbl = QLabel("Select a problem to begin guided investigation")
+        self.pivot_btn = QPushButton("Pivot && Open Story Graph")
+        self.raw_log_btn = QPushButton("View Raw Log")
+        self.ai_btn = QPushButton("Ask AI About This")
+        self.what_lbl = QLabel("")
+        self.why_lbl = QLabel("")
+        self.story_lbl = QLabel("")
+        self.steps_lbl = QLabel("")
+        self.tech_toggle = QPushButton(_TECH_SHOW)
+        self.tech_box = QPlainTextEdit()
+
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(10)
-
         root.addLayout(self._build_metric_strip())
 
-        self.health_banner = QLabel("")
         self.health_banner.setWordWrap(True)
         root.addWidget(self.health_banner)
 
@@ -153,18 +167,15 @@ class OverviewPane(QWidget):
         layout.addWidget(hdr)
 
         controls = QHBoxLayout()
-        self.sev_filter = QComboBox()
         self.sev_filter.addItems(["All", "critical", "error", "warning"])
         self.sev_filter.currentTextChanged.connect(self._populate_table)
         controls.addWidget(self.sev_filter)
 
-        self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter problems...")
         self.search_edit.textChanged.connect(self._populate_table)
         controls.addWidget(self.search_edit, 1)
         layout.addLayout(controls)
 
-        self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Severity", "Problem", "Hits", "Source"])
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -194,44 +205,37 @@ class OverviewPane(QWidget):
         layout.setSpacing(10)
 
         top_row = QHBoxLayout()
-        self.sev_badge = QLabel("READY")
         self.sev_badge.setProperty("role", "badge_ok")
         top_row.addWidget(self.sev_badge)
-        self.headline_lbl = QLabel("Select a problem to begin guided investigation")
         self.headline_lbl.setProperty("role", "heading")
         self.headline_lbl.setWordWrap(True)
         top_row.addWidget(self.headline_lbl, 1)
         layout.addLayout(top_row)
 
         actions = QHBoxLayout()
-        self.pivot_btn = QPushButton("Pivot && Open Story Graph")
         self.pivot_btn.setProperty("role", "primary")
         self.pivot_btn.clicked.connect(self._emit_pivot)
         actions.addWidget(self.pivot_btn)
 
-        self.raw_log_btn = QPushButton("View Raw Log")
         self.raw_log_btn.clicked.connect(self._emit_raw_log)
         actions.addWidget(self.raw_log_btn)
 
-        self.ai_btn = QPushButton("Ask AI About This")
         self.ai_btn.setProperty("role", "ai")
         self.ai_btn.clicked.connect(self._emit_ai)
         actions.addWidget(self.ai_btn)
         actions.addStretch(1)
         layout.addLayout(actions)
 
-        self.what_lbl = self._add_section(layout, "WHAT HAPPENED")
-        self.why_lbl = self._add_section(layout, "WHY IT LIKELY HAPPENED")
-        self.story_lbl = self._add_section(layout, "CAUSAL CHAIN (WHAT LED HERE)")
-        self.steps_lbl = self._add_section(layout, "RECOMMENDED NEXT STEPS")
+        self._attach_section(layout, "WHAT HAPPENED", self.what_lbl)
+        self._attach_section(layout, "WHY IT LIKELY HAPPENED", self.why_lbl)
+        self._attach_section(layout, "CAUSAL CHAIN (WHAT LED HERE)", self.story_lbl)
+        self._attach_section(layout, "RECOMMENDED NEXT STEPS", self.steps_lbl)
 
-        self.tech_toggle = QPushButton(_TECH_SHOW)
         self.tech_toggle.setProperty("role", "subtle")
         self.tech_toggle.setCheckable(True)
         self.tech_toggle.toggled.connect(self._toggle_technical)
         layout.addWidget(self.tech_toggle)
 
-        self.tech_box = QPlainTextEdit()
         self.tech_box.setReadOnly(True)
         self.tech_box.setFont(mono(9))
         self.tech_box.setMinimumHeight(180)
@@ -243,15 +247,13 @@ class OverviewPane(QWidget):
         return scroll
 
     @staticmethod
-    def _add_section(parent: QVBoxLayout, title: str) -> QLabel:
+    def _attach_section(parent: QVBoxLayout, title: str, body: QLabel) -> None:
         heading = QLabel(title)
         heading.setProperty("role", "section")
         parent.addWidget(heading)
-        body = QLabel("")
         body.setWordWrap(True)
         body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         parent.addWidget(body)
-        return body
 
     def filter_severity(self, severity: str) -> None:
         """Filter the Problems Found table in-place (clicking same severity resets to All)."""
