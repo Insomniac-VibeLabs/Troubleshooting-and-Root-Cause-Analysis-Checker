@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+_REDACTED_KV = r"\1[REDACTED]"
+
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # PEM private key blocks
     (
@@ -17,7 +19,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Bearer / JWT tokens
     (
-        re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(r"(?i)(Bearer\s+)[a-z0-9._~+/=-]{16,}"),
         r"\1[REDACTED_TOKEN]",
     ),
     (
@@ -26,7 +28,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Common cloud / provider token prefixes
     (
-        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}\b"),
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_\w{20,}\b"),
         "[REDACTED_GITHUB_TOKEN]",
     ),
     (
@@ -50,16 +52,26 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^/\s:@]{1,64}:)([^/\s@]{3,128})(@)"),
         r"\1[REDACTED_SECRET]\3",
     ),
-    # Key=value or JSON-style secrets
+    # Key=value or JSON-style secrets (split to keep regex complexity low)
+    (
+        re.compile(r'(?i)("?(?:password|passwd|pwd|secret)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'),
+        _REDACTED_KV,
+    ),
     (
         re.compile(
-            r'(?i)("?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'
+            r'(?i)("?(?:api[_-]?key|private[_-]?key|client[_-]?secret)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'
         ),
-        r"\1[REDACTED]",
+        _REDACTED_KV,
+    ),
+    (
+        re.compile(
+            r'(?i)("?(?:access[_-]?token|refresh[_-]?token|auth[_-]?token)"?\s*[:=]\s*"?)([^\s",;}\]]{4,256})'
+        ),
+        _REDACTED_KV,
     ),
     # User home paths (Windows and POSIX)
     (
-        re.compile(r"(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^\\/:*?\"<>|\s]+", re.IGNORECASE),
+        re.compile(r"(?:[a-z]:)?[\\/](?:Users|home)[\\/][^\\/:*?\"<>|\s]+", re.IGNORECASE),
         "~",
     ),
 )

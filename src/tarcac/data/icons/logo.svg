@@ -1,22 +1,116 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0c1017"/>
-      <stop offset="100%" stop-color="#182334"/>
+    <linearGradient id="shieldBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0f18"/>
+      <stop offset="55%" stop-color="#111a29"/>
+      <stop offset="100%" stop-color="#070b12"/>
     </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#5ab8ff"/>
-      <stop offset="100%" stop-color="#3fd4b6"/>
+    <linearGradient id="shieldRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#f97316"/>
     </linearGradient>
+    <linearGradient id="bezelGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="45%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="handleGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#94a3b8"/>
+      <stop offset="45%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="collarGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <radialGradient id="lensGlass" cx="42%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#172a45"/>
+      <stop offset="70%" stop-color="#0b1322"/>
+      <stop offset="100%" stop-color="#050811"/>
+    </radialGradient>
+    <radialGradient id="faultGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff3b5c" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#ef4444" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#ef4444" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="44" fill="url(#bg)" stroke="#273044" stroke-width="6"/>
-  <!-- Root-cause diagnostic trace lines -->
-  <circle cx="110" cy="110" r="64" fill="#131924" stroke="url(#ring)" stroke-width="12"/>
-  <path d="M158 158 L206 206" stroke="url(#ring)" stroke-width="18" stroke-linecap="round"/>
-  <!-- Diagnostic pulse inside lens -->
-  <polyline points="62,112 84,112 96,82 112,138 126,98 136,112 158,112"
-            fill="none" stroke="#ffd23f" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Root node highlight -->
-  <circle cx="112" cy="138" r="7" fill="#ff5a5a"/>
-  <circle cx="96" cy="82" r="6" fill="#5ab8ff"/>
+
+  <!-- Armored octagonal dark carbon badge -->
+  <polygon points="68,10 188,10 246,68 246,188 188,246 68,246 10,188 10,68"
+           fill="url(#shieldBg)" stroke="url(#shieldRim)" stroke-width="5"/>
+  <polygon points="74,20 182,20 236,74 236,182 182,236 74,236 20,182 20,74"
+           fill="none" stroke="#1e2d44" stroke-width="2"/>
+
+  <!-- Subtle background diagnostic circuit traces -->
+  <g stroke="#1b324d" stroke-width="3" fill="none" stroke-linecap="round">
+    <path d="M24,92 L48,92 L58,82"/>
+    <path d="M24,164 L44,164 L60,148"/>
+    <path d="M164,24 L164,46 L150,60"/>
+    <path d="M232,110 L204,110 L190,96"/>
+    <path d="M96,232 L96,204 L110,190"/>
+  </g>
+  <g fill="#38bdf8" opacity="0.65">
+    <circle cx="24" cy="92" r="3.5"/>
+    <circle cx="24" cy="164" r="3.5"/>
+    <circle cx="164" cy="24" r="3.5"/>
+    <circle cx="232" cy="110" r="3.5"/>
+    <circle cx="96" cy="232" r="3.5"/>
+  </g>
+
+  <!-- Tactical handle & amber locking collar -->
+  <line x1="158" y1="158" x2="218" y2="218" stroke="#020617" stroke-width="32" stroke-linecap="round"/>
+  <line x1="158" y1="158" x2="216" y2="216" stroke="url(#handleGrad)" stroke-width="24" stroke-linecap="round"/>
+  <!-- Grip ribs -->
+  <g stroke="#0f172a" stroke-width="4" stroke-linecap="round">
+    <line x1="176" y1="190" x2="190" y2="176"/>
+    <line x1="186" y1="200" x2="200" y2="186"/>
+    <line x1="196" y1="210" x2="210" y2="196"/>
+  </g>
+  <!-- Glowing amber neck collar -->
+  <line x1="150" y1="150" x2="167" y2="167" stroke="url(#collarGrad)" stroke-width="26" stroke-linecap="butt"/>
+  <line x1="150" y1="150" x2="167" y2="167" stroke="#fef08a" stroke-width="4" opacity="0.7"/>
+
+  <!-- Outer machined bezel + shadow -->
+  <circle cx="108" cy="108" r="76" fill="#020617" opacity="0.65"/>
+  <circle cx="108" cy="108" r="72" fill="url(#lensGlass)" stroke="url(#bezelGrad)" stroke-width="12"/>
+  <circle cx="108" cy="108" r="61" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="14 8" opacity="0.7"/>
+
+  <!-- Precision reticle ticks on bezel -->
+  <g stroke="#e0f2fe" stroke-width="3.5" stroke-linecap="round">
+    <line x1="108" y1="31" x2="108" y2="44"/>
+    <line x1="108" y1="172" x2="108" y2="185"/>
+    <line x1="31" y1="108" x2="44" y2="108"/>
+    <line x1="172" y1="108" x2="185" y2="108"/>
+  </g>
+
+  <!-- Subtle diagonal glass specular reflection -->
+  <path d="M62,72 A56,56 0 0,1 132,56" fill="none" stroke="#bae6fd" stroke-width="5" stroke-linecap="round" opacity="0.28"/>
+
+  <!-- Root-cause causal graph inside lens -->
+  <circle cx="108" cy="110" r="32" fill="url(#faultGlow)"/>
+  <!-- Causal chain edges -->
+  <g stroke-width="4" stroke-linecap="round" fill="none">
+    <line x1="68" y1="88" x2="108" y2="110" stroke="#fbbf24"/>
+    <line x1="108" y1="110" x2="148" y2="86" stroke="#ff4d6d"/>
+    <line x1="108" y1="110" x2="144" y2="136" stroke="#38bdf8"/>
+    <line x1="108" y1="110" x2="72" y2="138" stroke="#38bdf8"/>
+  </g>
+
+  <!-- Crosshair brackets around the root-cause fault core -->
+  <g stroke="#ff4d6d" stroke-width="3" fill="none" stroke-linecap="round">
+    <path d="M90,98 L90,92 L96,92"/>
+    <path d="M126,98 L126,92 L120,92"/>
+    <path d="M90,122 L90,128 L96,128"/>
+    <path d="M126,122 L126,128 L120,128"/>
+  </g>
+
+  <!-- Nodes: trigger (amber), root fault (crimson core), downstream symptoms (cyan) -->
+  <circle cx="68" cy="88" r="8" fill="#fbbf24" stroke="#0f172a" stroke-width="2.5"/>
+  <circle cx="148" cy="86" r="7.5" fill="#ff4d6d" stroke="#0f172a" stroke-width="2.5"/>
+  <circle cx="144" cy="136" r="7.5" fill="#38bdf8" stroke="#0f172a" stroke-width="2.5"/>
+  <circle cx="72" cy="138" r="7.5" fill="#38bdf8" stroke="#0f172a" stroke-width="2.5"/>
+  <!-- Glowing Root Cause Core -->
+  <circle cx="108" cy="110" r="13" fill="#ff2e55" stroke="#fff1f2" stroke-width="3"/>
+  <circle cx="108" cy="110" r="4.5" fill="#ffffff"/>
 </svg>

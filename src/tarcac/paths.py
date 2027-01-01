@@ -87,3 +87,50 @@ def licenses_text() -> str:
         if target.is_file():
             parts.append(target.read_text("utf-8"))
     return "\n\n".join(parts)
+
+
+_PROTECTED_WRITE_DIRS = (
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/boot",
+    "/proc",
+    "/sys",
+)
+
+
+def sanitize_cli_path(raw_path: Path, *, allow_missing: bool = False, for_write: bool = False) -> Path:
+    """Validate and canonicalize a local filesystem path before read/write operations.
+
+    Rejects null bytes, explicit '..' path-traversal segments, symlink targets on write,
+    and writes into protected OS directories. Uses Path.is_relative_to containment check.
+    """
+    raw_text = str(raw_path)
+    if not raw_text or "\x00" in raw_text:
+        raise ValueError("Path is empty or contains a null byte.")
+    if ".." in raw_path.parts:
+        raise ValueError("Path traversal ('..') segments are not permitted; supply a direct path.")
+    if for_write and raw_path.is_symlink():
+        raise ValueError("Refusing to write through a symbolic link.")
+    resolved = raw_path.resolve()
+    anchor = Path(resolved.anchor) if resolved.anchor else Path.cwd().resolve()
+    if not resolved.is_relative_to(anchor):
+        raise ValueError(f"Path '{resolved}' failed root containment validation.")
+    if for_write:
+        _check_not_protected_system_path(resolved)
+    if not allow_missing and not resolved.exists():
+        raise FileNotFoundError(f"Path does not exist: {resolved}")
+    return resolved
+
+
+def _check_not_protected_system_path(resolved: Path) -> None:
+    if sys.platform == "win32":
+        win_sys = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")).resolve()
+        if resolved.is_relative_to(win_sys):
+            raise ValueError(f"Refusing to write inside protected Windows directory: {win_sys}")
+        return
+    for protected in _PROTECTED_WRITE_DIRS:
+        prot_path = Path(protected)
+        if resolved == prot_path or resolved.is_relative_to(prot_path):
+            raise ValueError(f"Refusing to write inside protected system directory: {protected}")

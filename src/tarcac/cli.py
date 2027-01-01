@@ -15,6 +15,18 @@ from tarcac.agent import server as mcp_server
 from tarcac.core import privilege, redaction
 from tarcac.core.intake import ingest_raw_text
 from tarcac.core.session import Session, create_collection_bundle
+from tarcac.paths import sanitize_cli_path
+
+
+def _safe_cli_path(raw: Path, *, allow_missing: bool = False, for_write: bool = False) -> Path:
+    try:
+        return sanitize_cli_path(raw, allow_missing=allow_missing, for_write=for_write)
+    except (OSError, ValueError) as exc:
+        raise log.Explained(str(exc)) from exc
+
+
+def _safe_hours(raw_hours: int) -> int:
+    return max(1, min(int(raw_hours), 8760))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -33,9 +45,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"TARCAC {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    time_opts = argparse.ArgumentParser(add_help=False)
+    time_opts.add_argument("--start", default="", help="Incident start timestamp (e.g. '2026-12-31 15:30').")
+    time_opts.add_argument("--end", default="", help="Incident resolved timestamp (blank = ongoing).")
+    time_opts.add_argument("--padding", type=int, default=15, help="Context buffer in minutes (default: 15).")
+    time_opts.add_argument(
+        "--source-tz",
+        default="local",
+        help="Timezone for naive local logs ('local', 'UTC', or '+HH:MM'/'-HH:MM').",
+    )
+
     scan_p = sub.add_parser(
         "scan",
-        parents=[parent],
+        parents=[parent, time_opts],
         help="Scan this system (read-only, least privilege) and report findings.",
     )
     scan_p.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default: 24).")
@@ -45,7 +67,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     analyze_p = sub.add_parser(
         "analyze",
-        parents=[parent],
+        parents=[parent, time_opts],
         help="Analyze uploaded log files, folders, or ZIP/tar archives offline.",
     )
     analyze_p.add_argument("paths", nargs="+", type=Path, help="Files, folders, or archives to analyze.")
@@ -82,9 +104,10 @@ def _emit_report(session: Session, *, as_json: bool, out: Path | None, redact: b
         else session.export_markdown(redact=redact)
     )
     if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, "utf-8")
-        print(f"Wrote TARCAC report to {out}")
+        safe_out = _safe_cli_path(out, allow_missing=True, for_write=True)
+        safe_out.parent.mkdir(parents=True, exist_ok=True)
+        safe_out.write_text(text, "utf-8")
+        print(f"Wrote TARCAC report to {safe_out}")
     else:
         print(text, end="")
     return 0
@@ -123,6 +146,20 @@ def _run_selftest() -> int:
     return 0
 
 
+def _apply_time_args(session: Session, args: argparse.Namespace) -> None:
+    from tarcac.core.time_utils import IncidentWindow, parse_timezone_spec, parse_user_timestamp
+
+    tz = parse_timezone_spec(getattr(args, "source_tz", "local"))
+    if getattr(args, "source_tz", "local") != "local":
+        session.set_source_timezone(tz)
+    start_dt = parse_user_timestamp(getattr(args, "start", ""), default_tz=tz)
+    end_dt = parse_user_timestamp(getattr(args, "end", ""), default_tz=tz)
+    if start_dt or end_dt:
+        session.set_incident_window(
+            IncidentWindow(start_utc=start_dt, end_utc=end_dt, padding_minutes=getattr(args, "padding", 15))
+        )
+
+
 def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command is None:
         from tarcac.gui.app import launch
@@ -133,14 +170,17 @@ def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command == "selftest":
         return _run_selftest()
     if args.command == "collect":
-        out = create_collection_bundle(args.out, hours=args.hours)
+        safe_out = _safe_cli_path(args.out, allow_missing=True, for_write=True)
+        out = create_collection_bundle(safe_out, hours=_safe_hours(args.hours))
         print(f"Collected read-only log bundle: {out}")
         return 0
     session = Session()
     if args.command == "scan":
-        session.scan_live(hours=args.hours)
+        session.scan_live(hours=_safe_hours(args.hours))
     else:
-        session.add_paths(args.paths)
+        safe_paths = [_safe_cli_path(p, allow_missing=True) for p in args.paths]
+        session.add_paths(safe_paths)
+    _apply_time_args(session, args)
     return _emit_report(session, as_json=args.as_json, out=args.out, redact=not args.no_redact)
 
 
@@ -159,6 +199,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     finally:
         diag_path = getattr(args, "diagnostic_log", None)
         if diag_path:
-            diag_path.parent.mkdir(parents=True, exist_ok=True)
-            diag_path.write_text(log.written(), "utf-8")
+            safe_diag = _safe_cli_path(diag_path, allow_missing=True, for_write=True)
+            safe_diag.parent.mkdir(parents=True, exist_ok=True)
+            safe_diag.write_text(log.written(), "utf-8")
     return exit_code
