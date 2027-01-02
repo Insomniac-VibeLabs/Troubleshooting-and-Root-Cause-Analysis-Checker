@@ -175,10 +175,12 @@ class Session:
 
     def pivot_event(self, source_id: str, line_number: int) -> PivotReport | None:
         """Build a cross-log PivotReport & Story Graph centered on any specific log line."""
-        events = self.all_events()
-        for ev in events:
-            if ev.source_id == source_id and ev.line_number == line_number:
-                return pivot_around_event(events, ev)
+        # Prefer the incident-window events (same scope as findings); fall back to everything collected
+        # so re-centering on an event outside the window still works.
+        for events in (self.active_events(), self.all_events()):
+            for ev in events:
+                if ev.source_id == source_id and ev.line_number == line_number:
+                    return pivot_around_event(events, ev)
         return None
 
     def summary_counts(self) -> dict[str, int]:

@@ -10,10 +10,12 @@ or query ``story_colors()`` for Story Graph rendering.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from string import Template
 
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QRectF
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication
 
@@ -217,7 +219,19 @@ def story_colors(theme_name: str = "dark") -> dict[str, str]:
         "pivot": t.danger,
         "cascade": t.accent,
         "entity_link": t.ai_accent,
+        "recurrence": t.muted,
+        "selected": t.text,
     }
+
+
+def story_chip_style(role: str, theme_name: str = "dark") -> str:
+    """Stylesheet for a Story Graph legend chip matching ``role``'s node border colour."""
+    palette = story_colors(theme_name)
+    color = palette.get(role, palette["edge"])
+    return (
+        f"QLabel {{ color: {color}; border: 1.5px solid {color}; border-radius: 9px; "
+        f"padding: 2px 9px; font-size: 11px; font-weight: 700; background: {palette['node_bg']}; }}"
+    )
 
 
 def mono(size: int = 10) -> QFont:
@@ -262,27 +276,49 @@ def apply_theme(app: QApplication, name: str = "dark") -> Theme:
     return theme
 
 
-def app_logo_pixmap(size: int = 28) -> QPixmap:
-    """Render TARCAC's SVG icon into a crisp HiDPI QPixmap sized to ``size`` logical pixels."""
-    svg = paths.icons_dir() / "logo.svg"
+_SMALL_LOGO_MAX = 48  # logical px; at or below this the bold small-size artwork stays crisp
+
+
+def _screen_scale() -> int:
+    """Return an integer oversampling factor matching the primary screen's pixel density (min 2x)."""
+    screen = QGuiApplication.primaryScreen() if QGuiApplication.instance() else None
+    ratio = screen.devicePixelRatio() if screen is not None else 1.0
+    return max(2, min(4, math.ceil(ratio * 2)))
+
+
+def app_logo_pixmap(size: int = 36) -> QPixmap:
+    """Render TARCAC's SVG icon into a crisp HiDPI QPixmap sized to ``size`` logical pixels.
+
+    Sizes up to 48 px use ``logo_small.svg`` (bold strokes, no fine detail) so the icon stays
+    legible in the toolbar; larger sizes use the full-detail ``logo.svg``.
+    """
+    name = "logo_small.svg" if size <= _SMALL_LOGO_MAX else "logo.svg"
+    svg = paths.icons_dir() / name
+    if not svg.is_file():
+        svg = paths.icons_dir() / "logo.svg"
     if not svg.is_file():
         return QPixmap()
     renderer = QSvgRenderer(str(svg))
     if not renderer.isValid():
         return QPixmap()
-    scale = 2
+    scale = _screen_scale()
     px = size * scale
     pixmap = QPixmap(px, px)
     pixmap.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    renderer.render(painter)
+    renderer.render(painter, QRectF(0, 0, px, px))
     painter.end()
     pixmap.setDevicePixelRatio(scale)
     return pixmap
 
 
 def app_icon() -> QIcon:
-    pixmap = app_logo_pixmap(64)
-    return QIcon(pixmap) if not pixmap.isNull() else QIcon()
+    """Multi-resolution window/taskbar icon: bold artwork for small sizes, full detail for large."""
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pixmap = app_logo_pixmap(size)
+        if not pixmap.isNull():
+            icon.addPixmap(pixmap)
+    return icon

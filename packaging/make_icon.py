@@ -19,6 +19,8 @@ def _png(logo: QSvgRenderer, size: int) -> bytes:
     image = QImage(size, size, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     logo.render(painter)
     painter.end()
     buffer = QBuffer()
@@ -27,11 +29,18 @@ def _png(logo: QSvgRenderer, size: int) -> bytes:
     return bytes(buffer.data().data())
 
 
+SMALL_MAX = 32  # sizes at or below this use the bold small-size artwork (logo_small.svg)
+
+
 def write(svg: Path, target: Path) -> Path:
     logo = QSvgRenderer(str(svg))
     if not logo.isValid():
         raise ValueError(f"cannot render {svg}")
-    pictures = [_png(logo, size) for size in SIZES]
+    small_svg = svg.with_name("logo_small.svg")
+    small = QSvgRenderer(str(small_svg)) if small_svg.is_file() else logo
+    if not small.isValid():
+        small = logo
+    pictures = [_png(small if size <= SMALL_MAX else logo, size) for size in SIZES]
     table, offset = struct.pack("<HHH", 0, 1, len(SIZES)), 6 + 16 * len(SIZES)
     for size, data in zip(SIZES, pictures, strict=True):
         side = size % 256

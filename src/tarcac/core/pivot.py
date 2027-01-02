@@ -34,6 +34,53 @@ _STOP_ENTITIES = frozenset(
     {"system", "service", "process", "error", "warning", "unknown", "windows", "kernel", "application"}
 )
 
+#: Seconds searched before / after the focus event for temporal neighbours.
+BEFORE_WINDOW_SECONDS = 300
+AFTER_WINDOW_SECONDS = 90
+
+#: Plain-English badge shown on each Story Graph node role.
+ROLE_LABELS: dict[str, str] = {
+    "trigger": "EARLIEST CLUE",
+    "preceding": "BEFORE",
+    "pivot": "FOCUS EVENT",
+    "cascade": "AFTER",
+    "entity_link": "SAME COMPONENT",
+    "recurrence": "SAME EVENT, OTHER TIME",
+}
+
+#: One-sentence explanation of what each role means and how TARCAC picked it.
+ROLE_HELP: dict[str, str] = {
+    "trigger": (
+        "The earliest warning/error TARCAC found in the 5 minutes before the focus event. "
+        "It is the first place to look for a possible cause (timing alone does not prove cause)."
+    ),
+    "preceding": (
+        "A warning/error logged in the 5 minutes BEFORE the focus event, in any collected log. "
+        "Events like this are candidate causes or early symptoms."
+    ),
+    "pivot": (
+        "The FOCUS EVENT: the problem you are investigating right now. Everything else on the graph "
+        "is arranged by how it relates to this event."
+    ),
+    "cascade": (
+        "A warning/error logged in the 90 seconds AFTER the focus event. Events like this are usually "
+        "knock-on effects (symptoms) rather than causes."
+    ),
+    "entity_link": (
+        "An event at any time that mentions the same driver, device, executable, or service as the "
+        "focus event, even if it is in a different log."
+    ),
+    "recurrence": (
+        "The same kind of event (same program and event ID) logged at a different time. Repeats point "
+        "to a recurring fault rather than a one-off."
+    ),
+}
+
+
+def role_label(role: str) -> str:
+    """Return the plain-English badge for a Story Graph ``role``."""
+    return ROLE_LABELS.get(role, role.replace("_", " ").upper())
+
 
 @dataclass(frozen=True)
 class StoryNode:
@@ -50,6 +97,7 @@ class StoryNode:
     label: str
     detail: str
     event_id: str = ""
+    offset_seconds: float | None = None  # seconds relative to the focus event (negative = before)
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "severity": self.severity.value}
@@ -81,6 +129,22 @@ class PivotReport:
     entity_matches: tuple[LogEvent, ...]
     nodes: tuple[StoryNode, ...]
     edges: tuple[StoryEdge, ...]
+    recurrences: tuple[LogEvent, ...] = ()
+
+    def related_events(self) -> list[tuple[str, LogEvent]]:
+        """Every event linked to the focus event, tagged with its role, for drill-down lists."""
+        tagged: list[tuple[str, LogEvent]] = [("preceding", ev) for ev in reversed(self.preceding_events)]
+        tagged += [("cascade", ev) for ev in self.following_events]
+        tagged += [("entity_link", ev) for ev in self.entity_matches]
+        tagged += [("recurrence", ev) for ev in self.recurrences]
+        seen: set[tuple[str, int]] = set()
+        out: list[tuple[str, LogEvent]] = []
+        for role, ev in tagged:  # an event listed under an earlier group is not repeated under a later one
+            key = (ev.source_id, ev.line_number)
+            if key not in seen:
+                seen.add(key)
+                out.append((role, ev))
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +155,7 @@ class PivotReport:
             "preceding_count": len(self.preceding_events),
             "following_count": len(self.following_events),
             "entity_match_count": len(self.entity_matches),
+            "recurrence_count": len(self.recurrences),
             "nodes": [n.to_dict() for n in self.nodes],
             "edges": [e.to_dict() for e in self.edges],
         }
@@ -102,7 +167,7 @@ class PivotReport:
         lines = ["```mermaid", "flowchart LR"]
         for node in self.nodes:
             safe_lbl = clean_text(node.label, 64).replace('"', "'")
-            lines.append(f'  {node.node_id}["{node.role.upper()}: {safe_lbl}"]')
+            lines.append(f'  {node.node_id}["{role_label(node.role)}: {safe_lbl}"]')
         for edge in self.edges:
             safe_e = clean_text(edge.label, 36).replace('"', "'")
             lines.append(f'  {edge.from_id} -->|"{safe_e}"| {edge.to_id}')
@@ -136,9 +201,31 @@ def _delta_label(earlier: LogEvent, later: LogEvent) -> str:
     return "sequence"
 
 
-def _make_node(node_id: str, role: str, event: LogEvent) -> StoryNode:
+def describe_offset(offset_seconds: float | None) -> str:
+    """Plain-English position of an event relative to the focus event (e.g. ``2.0 s before``)."""
+    if offset_seconds is None:
+        return "time unknown relative to the focus event"
+    if offset_seconds == 0:
+        return "at the same moment as the focus event"
+    secs = abs(offset_seconds)
+    if secs < 60:
+        amount = f"{secs:.1f} s"
+    elif secs < 3600:
+        amount = f"{secs / 60:.1f} min"
+    elif secs < 172800:
+        amount = f"{secs / 3600:.1f} h"
+    else:
+        amount = f"{secs / 86400:.1f} days"
+    return f"{amount} {'before' if offset_seconds < 0 else 'after'} the focus event"
+
+
+def make_story_node(node_id: str, role: str, event: LogEvent, focus: LogEvent | None = None) -> StoryNode:
+    """Build a StoryNode for ``event``; ``focus`` (the pivot event) is used to compute its time offset."""
     ts = event.timestamp.strftime("%H:%M:%S UTC") if event.timestamp else "no-ts"
     short_msg = clean_text(event.message, 90)
+    offset: float | None = None
+    if focus is not None and focus.timestamp and event.timestamp:
+        offset = (event.timestamp - focus.timestamp).total_seconds()
     return StoryNode(
         node_id=node_id,
         role=role,
@@ -151,6 +238,7 @@ def _make_node(node_id: str, role: str, event: LogEvent) -> StoryNode:
         label=f"{event.program} ({ts})\n{short_msg}",
         detail=event.message,
         event_id=event.event_id,
+        offset_seconds=offset,
     )
 
 
@@ -158,43 +246,75 @@ def _same_event(a: LogEvent, b: LogEvent) -> bool:
     return a.source_id == b.source_id and a.line_number == b.line_number
 
 
-def _synthesize_why(
-    pivot: LogEvent,
-    *,
-    decoded: str,
-    preceding: list[LogEvent],
-    following: list[LogEvent],
-    entity_hits: list[LogEvent],
-    entities: tuple[str, ...],
-) -> str:
-    parts: list[str] = []
-    if decoded:
-        parts.append(decoded)
-    if preceding:
-        earliest = preceding[0]
-        delta = _delta_label(earliest, pivot)
-        parts.append(
-            f"Preceding clue ({delta} earlier in {earliest.source_name}:{earliest.line_number} via {earliest.program}): "
-            f"{clean_text(earliest.message, 220)}"
-        )
-    else:
-        parts.append(
+@dataclass(frozen=True)
+class _PivotContext:
+    """Intermediate evidence gathered around one focus event."""
+
+    decoded: str
+    preceding: list[LogEvent]
+    following: list[LogEvent]
+    entity_hits: list[LogEvent]
+    entities: tuple[str, ...]
+    recurrences: list[LogEvent]
+
+
+def _ts_label(event: LogEvent) -> str:
+    return event.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC") if event.timestamp else "unknown time"
+
+
+def _why_preceding(pivot: LogEvent, preceding: list[LogEvent]) -> str:
+    if not preceding:
+        return (
             "No warning/error events appeared in the 5 minutes immediately before this event across the currently "
             "collected logs (consider expanding the incident window, checking Access Gaps, or running AI Live Inspection "
             "to inspect minidumps, recent driver/update installs, and storage health)."
         )
-    if entity_hits:
-        other_sources = sorted({e.source_name for e in entity_hits})
+    earliest = preceding[0]
+    delta = _delta_label(earliest, pivot)
+    return (
+        f"Earliest clue ({delta} earlier in {earliest.source_name}:{earliest.line_number} via {earliest.program}): "
+        f"{clean_text(earliest.message, 220)}"
+    )
+
+
+def _why_recurrences(pivot: LogEvent, recurrences: list[LogEvent]) -> str:
+    if not recurrences:
+        return ""
+    kind = f"{pivot.program} event {pivot.event_id}" if pivot.event_id else f"{pivot.program} event"
+    return (
+        f"The same {kind} appears {len(recurrences)} other time(s) in the collected logs "
+        f"(earliest {_ts_label(recurrences[0])}, latest {_ts_label(recurrences[-1])}), so this is a repeating "
+        "pattern rather than a one-off."
+    )
+
+
+def _synthesize_why(pivot: LogEvent, ctx: _PivotContext) -> str:
+    parts: list[str] = [ctx.decoded] if ctx.decoded else []
+    parts.append(_why_preceding(pivot, ctx.preceding))
+    if ctx.entity_hits:
+        other_sources = sorted({e.source_name for e in ctx.entity_hits})
         parts.append(
-            f"Cross-log pivot matched {len(entity_hits)} related event(s) sharing entities ({', '.join(entities[:4])}) "
+            f"{len(ctx.entity_hits)} other event(s) mention the same component ({', '.join(ctx.entities[:4])}) "
             f"in: {', '.join(other_sources[:4])}."
         )
-    if following:
+    if ctx.following:
         parts.append(
-            f"Followed by {len(following)} cascading warning/error event(s) within 90s "
-            f"(first: {following[0].program} in {following[0].source_name})."
+            f"Followed by {len(ctx.following)} knock-on warning/error event(s) within 90s "
+            f"(first: {ctx.following[0].program} in {ctx.following[0].source_name})."
         )
-    return " ".join(parts)
+    recur = _why_recurrences(pivot, ctx.recurrences)
+    if recur:
+        parts.append(recur)
+    return " ".join(_as_sentence(part) for part in parts)
+
+
+def _as_sentence(text: str) -> str:
+    text = text.strip()
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
+def _event_key(event: LogEvent) -> tuple[str, int]:
+    return (event.source_id, event.line_number)
 
 
 def _collect_temporal_neighbors(
@@ -221,24 +341,52 @@ def _collect_temporal_neighbors(
     return preceding, following
 
 
+_DIGITS_RE = re.compile(r"\d+")
+
+
+def _message_signature(message: str) -> str:
+    """Shape of a message with numbers masked, so repeats with different counters still match."""
+    return _DIGITS_RE.sub("#", message[:80].lower())
+
+
+def _is_same_kind(event: LogEvent, pivot: LogEvent) -> bool:
+    if event.program != pivot.program:
+        return False
+    if pivot.event_id:
+        return event.event_id == pivot.event_id
+    return _message_signature(event.message) == _message_signature(pivot.message)
+
+
+def _collect_recurrences(all_events: list[LogEvent], pivot: LogEvent, limit: int = 12) -> list[LogEvent]:
+    """Find other occurrences of the same kind of event (same program + event ID) at any time."""
+    hits = [ev for ev in all_events if not _same_event(ev, pivot) and _is_same_kind(ev, pivot)]
+    hits.sort(key=lambda e: e.timestamp.timestamp() if e.timestamp else 0.0)
+    return hits[:limit]
+
+
+def _mentions_component(event: LogEvent, pivot: LogEvent, components: list[str], program: str) -> bool:
+    haystack = f"{event.program} {event.message}".lower()
+    if any(ent in haystack for ent in components):
+        return True
+    # The focus event's own program name only counts as a link when it shows up in a *different* log.
+    return bool(program) and event.source_id != pivot.source_id and program in haystack
+
+
 def _collect_entity_matches(
     all_events: list[LogEvent],
     pivot: LogEvent,
     entities: tuple[str, ...],
+    exclude: set[tuple[str, int]],
 ) -> list[LogEvent]:
-    lower_entities = [ent.lower() for ent in entities]
-    if not lower_entities:
+    program = pivot.program.strip().lower()
+    components = [ent.lower() for ent in entities if ent.lower() != program]
+    if not components and not program:
         return []
     matches: list[LogEvent] = []
     for ev in all_events:
-        if (
-            _same_event(ev, pivot)
-            or ev.source_id == pivot.source_id
-            or ev.severity.rank < Severity.WARNING.rank
-        ):
+        if _event_key(ev) in exclude or ev.severity.rank < Severity.WARNING.rank:
             continue
-        haystack = f"{ev.program} {ev.message}".lower()
-        if any(ent in haystack for ent in lower_entities):
+        if _mentions_component(ev, pivot, components, program):
             matches.append(ev)
             if len(matches) >= 8:
                 break
@@ -249,39 +397,57 @@ def pivot_around_event(
     all_events: list[LogEvent],
     pivot: LogEvent,
     *,
-    before_seconds: int = 300,
-    after_seconds: int = 90,
+    before_seconds: int = BEFORE_WINDOW_SECONDS,
+    after_seconds: int = AFTER_WINDOW_SECONDS,
 ) -> PivotReport:
-    """Pivot across all ingested logs around ``pivot`` and construct a causal Story Graph."""
-    entities = extract_entities(pivot)
-    decoded = decode_event_insight(pivot)
-    preceding, following = _collect_temporal_neighbors(all_events, pivot, before_seconds, after_seconds)
-    entity_matches = _collect_entity_matches(all_events, pivot, entities)
+    """Pivot across all ingested logs around ``pivot`` and construct a causal Story Graph.
 
-    nodes, edges = _build_story_graph(pivot, preceding[-4:], following[:4], entity_matches[:3], entities)
-    why = _synthesize_why(
-        pivot,
-        decoded=decoded,
-        preceding=preceding[-4:],
+    The Story Graph is derived in four deterministic passes over every collected event:
+
+    1. **Before** - warnings/errors in the ``before_seconds`` preceding the focus event (candidate causes).
+    2. **After** - warnings/errors in the ``after_seconds`` following it (knock-on effects).
+    3. **Same component** - events at any time naming the same driver/device/executable/service.
+    4. **Same event, other time** - repeats of the same program + event ID (recurring fault check).
+    """
+    entities = extract_entities(pivot)
+    preceding, following = _collect_temporal_neighbors(all_events, pivot, before_seconds, after_seconds)
+    recurrences = _collect_recurrences(all_events, pivot)
+    exclude = {
+        _event_key(pivot),
+        *map(_event_key, preceding),
+        *map(_event_key, following),
+        *map(_event_key, recurrences),
+    }
+    entity_matches = _collect_entity_matches(all_events, pivot, entities, exclude)
+
+    # Graph shows the earliest clue plus the 3 events closest to the focus event.
+    shown_before = preceding if len(preceding) <= 4 else [preceding[0], *preceding[-3:]]
+    nodes, edges = _build_story_graph(pivot, shown_before, following[:4], entity_matches[:3], entities)
+    ctx = _PivotContext(
+        decoded=decode_event_insight(pivot),
+        preceding=shown_before,
         following=following[:4],
         entity_hits=entity_matches,
         entities=entities,
+        recurrences=recurrences,
     )
     return PivotReport(
         pivot_event=pivot,
-        decoded_insight=decoded,
-        why_summary=why,
+        decoded_insight=ctx.decoded,
+        why_summary=_synthesize_why(pivot, ctx),
         extracted_entities=entities,
-        preceding_events=tuple(preceding[-12:]),
+        preceding_events=tuple(preceding[:1] + preceding[1:][-11:]),
         following_events=tuple(following[:12]),
         entity_matches=tuple(entity_matches[:10]),
         nodes=tuple(nodes),
         edges=tuple(edges),
+        recurrences=tuple(recurrences),
     )
 
 
 @dataclass
 class _GraphAcc:
+    focus: LogEvent
     seen_keys: set[tuple[str, int]]
     nodes: list[StoryNode]
     edges: list[StoryEdge]
@@ -296,7 +462,7 @@ def _add_preceding_nodes(preceding: list[LogEvent], acc: _GraphAcc) -> str:
         acc.seen_keys.add(key)
         nid = f"P{idx}"
         role = "trigger" if idx == 1 else "preceding"
-        acc.nodes.append(_make_node(nid, role, ev))
+        acc.nodes.append(make_story_node(nid, role, ev, acc.focus))
         if prev_id:
             acc.edges.append(StoryEdge(prev_id, nid, "preceded_by", _delta_label(preceding[idx - 2], ev)))
         prev_id = nid
@@ -311,7 +477,7 @@ def _add_cascade_nodes(pivot: LogEvent, pivot_id: str, following: list[LogEvent]
             continue
         acc.seen_keys.add(key)
         nid = f"C{idx}"
-        acc.nodes.append(_make_node(nid, "cascade", ev))
+        acc.nodes.append(make_story_node(nid, "cascade", ev, acc.focus))
         prev_ev = pivot if idx == 1 else following[idx - 2]
         acc.edges.append(StoryEdge(last_cascade_id, nid, "cascade", _delta_label(prev_ev, ev)))
         last_cascade_id = nid
@@ -323,14 +489,14 @@ def _add_entity_nodes(
     entities: tuple[str, ...],
     acc: _GraphAcc,
 ) -> None:
-    shared_lbl = f"shared: {entities[0]}" if entities else "related log"
+    shared_lbl = f"same: {entities[0]}" if entities else "same component"
     for idx, ev in enumerate(entity_matches, start=1):
         key = (ev.source_id, ev.line_number)
         if key in acc.seen_keys:
             continue
         acc.seen_keys.add(key)
         nid = f"E{idx}"
-        acc.nodes.append(_make_node(nid, "entity_link", ev))
+        acc.nodes.append(make_story_node(nid, "entity_link", ev, acc.focus))
         acc.edges.append(StoryEdge(nid, pivot_id, "shared_entity", shared_lbl))
 
 
@@ -341,12 +507,12 @@ def _build_story_graph(
     entity_matches: list[LogEvent],
     entities: tuple[str, ...],
 ) -> tuple[list[StoryNode], list[StoryEdge]]:
-    acc = _GraphAcc(seen_keys={(pivot.source_id, pivot.line_number)}, nodes=[], edges=[])
+    acc = _GraphAcc(focus=pivot, seen_keys={(pivot.source_id, pivot.line_number)}, nodes=[], edges=[])
 
     prev_id = _add_preceding_nodes(preceding, acc)
 
     pivot_id = "PIVOT"
-    acc.nodes.append(_make_node(pivot_id, "pivot", pivot))
+    acc.nodes.append(make_story_node(pivot_id, "pivot", pivot, pivot))
     if prev_id:
         acc.edges.append(StoryEdge(prev_id, pivot_id, "triggered", _delta_label(preceding[-1], pivot)))
 
@@ -356,11 +522,19 @@ def _build_story_graph(
 
 
 def pivot_for_finding(all_events: list[LogEvent], finding: Finding) -> PivotReport | None:
-    """Locate the primary event behind ``finding`` and run a full cross-log pivot around it."""
+    """Locate the event behind ``finding`` and run a full cross-log pivot around it.
+
+    When a finding matched several occurrences, the most severe (then most recent) one becomes the focus
+    event - usually the incident being investigated; repeats appear as "Same event, other times".
+    """
     if not finding.evidence:
         return None
-    ref = finding.evidence[0]
-    for ev in all_events:
-        if ev.source_id == ref.source_id and ev.line_number == ref.line_number:
-            return pivot_around_event(all_events, ev)
-    return None
+    refs = {(ref.source_id, ref.line_number) for ref in finding.evidence}
+    candidates = [ev for ev in all_events if _event_key(ev) in refs]
+    if not candidates:
+        return None
+    focus = max(
+        candidates,
+        key=lambda e: (e.severity.rank, e.timestamp.timestamp() if e.timestamp else float("-inf")),
+    )
+    return pivot_around_event(all_events, focus)
