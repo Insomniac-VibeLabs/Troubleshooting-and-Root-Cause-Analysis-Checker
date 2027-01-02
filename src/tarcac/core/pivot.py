@@ -19,7 +19,7 @@ from datetime import timedelta
 from typing import Any
 
 from tarcac.core.models import Finding, LogEvent, Severity, clean_text
-from tarcac.core.rules import decode_event_insight
+from tarcac.core.rules import decode_event_insight, evaluate_rules
 
 _ENTITY_RE = re.compile(
     r"\b([a-z0-9_-]{3,40}\.(?:sys|dll|exe|service|so|conf|yaml|json)|"
@@ -31,7 +31,26 @@ _PROC_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _STOP_ENTITIES = frozenset(
-    {"system", "service", "process", "error", "warning", "unknown", "windows", "kernel", "application"}
+    {
+        "system",
+        "service",
+        "process",
+        "error",
+        "warning",
+        "unknown",
+        "windows",
+        "kernel",
+        "application",
+        "log",
+        "logs",
+        "main",
+        "info",
+        "debug",
+        "warn",
+        "client",
+        "default",
+        "eventlog",
+    }
 )
 
 #: Seconds searched before / after the focus event for temporal neighbours.
@@ -130,6 +149,9 @@ class PivotReport:
     nodes: tuple[StoryNode, ...]
     edges: tuple[StoryEdge, ...]
     recurrences: tuple[LogEvent, ...] = ()
+    probable_cause: str = ""
+    recommended_fixes: tuple[str, ...] = ()
+    investigation_steps: tuple[str, ...] = ()
 
     def related_events(self) -> list[tuple[str, LogEvent]]:
         """Every event linked to the focus event, tagged with its role, for drill-down lists."""
@@ -151,6 +173,9 @@ class PivotReport:
             "pivot_event": self.pivot_event.to_dict(),
             "decoded_insight": self.decoded_insight,
             "why_summary": self.why_summary,
+            "probable_cause": self.probable_cause,
+            "recommended_fixes": list(self.recommended_fixes),
+            "investigation_steps": list(self.investigation_steps),
             "extracted_entities": list(self.extracted_entities),
             "preceding_count": len(self.preceding_events),
             "following_count": len(self.following_events),
@@ -378,8 +403,11 @@ def _collect_entity_matches(
     entities: tuple[str, ...],
     exclude: set[tuple[str, int]],
 ) -> list[LogEvent]:
-    program = pivot.program.strip().lower()
-    components = [ent.lower() for ent in entities if ent.lower() != program]
+    raw_prog = pivot.program.strip().lower()
+    program = "" if raw_prog in _STOP_ENTITIES or len(raw_prog) < 3 else raw_prog
+    components = [
+        ent.lower() for ent in entities if ent.lower() != program and ent.lower() not in _STOP_ENTITIES
+    ]
     if not components and not program:
         return []
     matches: list[LogEvent] = []
@@ -393,12 +421,124 @@ def _collect_entity_matches(
     return matches
 
 
+_FALLBACK_FIX_HINTS: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
+    (
+        ("reqwest", "timeout", "timed out", "dns", "tls", "ssl", "connection", "unreachable", "socket"),
+        "A network request or updater connection failed (timeout, DNS, TLS, or blocked endpoint).",
+        (
+            "Check internet connectivity, DNS resolution, VPN/proxy settings, and firewall rules for this app.",
+            "Confirm whether the remote server or updater endpoint was temporarily unreachable.",
+            "Retry after verifying network access, or inspect proxy/certificate errors in Log Explorer.",
+        ),
+    ),
+    (
+        ("access denied", "permission", "unauthorized", "forbidden", "privilege", "symlink"),
+        "The program lacked permission to read/write a file, symlink, or protected system resource.",
+        (
+            "Check which account or permission group the program runs under.",
+            "Review any Access Gaps in Sources & Software or grant the specific folder/group permission needed.",
+            "Avoid blanket admin elevation unless the specific operation requires it.",
+        ),
+    ),
+    (
+        ("disk", "nvme", "storage", "volume", "ntfs", "i/o", "bad block", "bitlocker"),
+        "A storage, volume, or filesystem read/write issue occurred around this event.",
+        (
+            "Check drive SMART health and free space (you can enable read-only AI Live Inspection to check SMART).",
+            "Inspect Event Viewer / dmesg for controller resets, cable issues, or NTFS/BitLocker volume warnings.",
+            "Back up important data before running filesystem repair tools (chkdsk / fsck).",
+        ),
+    ),
+)
+
+
+def _match_fallback_hint(pivot: LogEvent) -> tuple[str, tuple[str, ...]]:
+    haystack = f"{pivot.program} {pivot.message}".lower()
+    for keywords, hint_cause, hint_fixes in _FALLBACK_FIX_HINTS:
+        if any(kw in haystack for kw in keywords):
+            return hint_cause, hint_fixes
+    return "", ()
+
+
+def _base_cause_and_fixes(
+    pivot: LogEvent,
+    decoded: str,
+    finding: Finding | None,
+) -> tuple[list[str], tuple[str, ...]]:
+    matched = finding or next(iter(evaluate_rules([pivot])), None)
+    cause_parts: list[str] = []
+    if decoded:
+        cause_parts.append(_as_sentence(decoded))
+    elif matched is not None and matched.likely_cause:
+        cause_parts.append(_as_sentence(matched.likely_cause))
+    fixes: tuple[str, ...] = matched.next_steps if matched and matched.next_steps else ()
+    if not cause_parts or not fixes:
+        hint_cause, hint_fixes = _match_fallback_hint(pivot)
+        if not cause_parts and hint_cause:
+            cause_parts.append(hint_cause)
+        if not fixes and hint_fixes:
+            fixes = hint_fixes
+    return cause_parts, fixes
+
+
+def _contextual_cause_and_fixes(
+    pivot: LogEvent,
+    ctx: _PivotContext,
+    finding: Finding | None,
+) -> tuple[str, tuple[str, ...]]:
+    cause_parts, fixes = _base_cause_and_fixes(pivot, ctx.decoded, finding)
+    if ctx.preceding:
+        first = ctx.preceding[0]
+        cause_parts.append(
+            f"Possible trigger {_delta_label(first, pivot)} earlier: {first.program} "
+            f"({first.source_name}:{first.line_number}) — {clean_text(first.message, 140)}."
+        )
+    if ctx.recurrences:
+        cause_parts.append(
+            f"This exact event occurred {len(ctx.recurrences)} other time(s), pointing to a repeating fault."
+        )
+    cause = " ".join(cause_parts) or (
+        "No single built-in rule matched this raw log line. Inspect the surrounding lines in Log Explorer "
+        "or run 'Ask AI for Root Cause & Fix' so the AI can read the full raw context."
+    )
+    default_fixes = (
+        "Click 'Open in Log Explorer' to read the 15 lines before and after this event.",
+        "Click 'Ask AI for Root Cause & Fix' to let the AI inspect raw logs and suggest a concrete fix.",
+    )
+    return cause, (fixes or default_fixes)[:4]
+
+
+def _build_investigation_steps(ctx: _PivotContext) -> tuple[str, ...]:
+    steps: list[str] = []
+    if ctx.preceding:
+        steps.append(
+            "Start at the leftmost amber box (EARLIEST CLUE) and work right — earlier warnings are the top root-cause suspects."
+        )
+    else:
+        steps.append(
+            "No earlier warnings appeared in the 5-minute window — try widening the date/time filter above or checking Access Gaps."
+        )
+    if ctx.entity_hits:
+        steps.append(
+            "Click the purple SAME COMPONENT boxes to see how this same driver, app, or service failed elsewhere."
+        )
+    if ctx.recurrences:
+        steps.append(
+            "Expand 'SAME EVENT, OTHER TIMES' in Related Events to compare what happened before each repeat."
+        )
+    steps.append(
+        "Click 'Ask AI for Root Cause & Fix' (with RAW logs enabled) to confirm the exact 'why' and step-by-step fix."
+    )
+    return tuple(steps)
+
+
 def pivot_around_event(
     all_events: list[LogEvent],
     pivot: LogEvent,
     *,
     before_seconds: int = BEFORE_WINDOW_SECONDS,
     after_seconds: int = AFTER_WINDOW_SECONDS,
+    finding: Finding | None = None,
 ) -> PivotReport:
     """Pivot across all ingested logs around ``pivot`` and construct a causal Story Graph.
 
@@ -431,6 +571,8 @@ def pivot_around_event(
         entities=entities,
         recurrences=recurrences,
     )
+    probable_cause, recommended_fixes = _contextual_cause_and_fixes(pivot, ctx, finding)
+    investigation_steps = _build_investigation_steps(ctx)
     return PivotReport(
         pivot_event=pivot,
         decoded_insight=ctx.decoded,
@@ -442,6 +584,9 @@ def pivot_around_event(
         nodes=tuple(nodes),
         edges=tuple(edges),
         recurrences=tuple(recurrences),
+        probable_cause=probable_cause,
+        recommended_fixes=recommended_fixes,
+        investigation_steps=investigation_steps,
     )
 
 
@@ -537,4 +682,4 @@ def pivot_for_finding(all_events: list[LogEvent], finding: Finding) -> PivotRepo
         candidates,
         key=lambda e: (e.severity.rank, e.timestamp.timestamp() if e.timestamp else float("-inf")),
     )
-    return pivot_around_event(all_events, focus)
+    return pivot_around_event(all_events, focus, finding=finding)

@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
 
         self.ai_toolbar_btn = QPushButton("Investigate with AI")
         self.priv_banner = QLabel("")
+        self.gaps_jump_btn = QPushButton("View Access Gaps")
         self.time_bar = TimeWindowBar(self)
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.tabs = QTabWidget()
@@ -214,8 +215,16 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(12, 8, 12, 8)
         root.setSpacing(8)
 
+        priv_row = QHBoxLayout()
+        priv_row.setContentsMargins(0, 0, 0, 0)
+        priv_row.setSpacing(8)
         self.priv_banner.setWordWrap(True)
-        root.addWidget(self.priv_banner)
+        priv_row.addWidget(self.priv_banner, 1)
+        self.gaps_jump_btn.setProperty("role", "subtle")
+        self.gaps_jump_btn.setVisible(False)
+        self.gaps_jump_btn.clicked.connect(lambda: self._jump_sources(2))
+        priv_row.addWidget(self.gaps_jump_btn)
+        root.addLayout(priv_row)
 
         self.time_bar.window_changed.connect(self._on_window_changed)
         self.time_bar.timezone_changed.connect(self._on_tz_changed)
@@ -418,8 +427,9 @@ class MainWindow(QMainWindow):
         self.ai_panel.focus_with_prompt(
             f"Inspect the RAW log context around {ev.source_name}:{ev.line_number} ({ev.program}) using "
             f"read_log_chunk('{ev.source_id}', {max(1, ev.line_number - 25)}, 60) and "
-            f"pivot_event('{ev.source_id}', {ev.line_number}). Explain in plain English why this chain happened, "
-            "verify with read-only live inspection if enabled, and call save_rca."
+            f"pivot_event('{ev.source_id}', {ev.line_number}). Return a clear plain-English answer with: "
+            "1) Root Cause ('Why' it happened), 2) Cited raw log evidence, and 3) Concrete step-by-step Fix. "
+            "Verify with read-only live inspection if enabled, and call save_rca."
         )
 
     def _jump_sources(self, sub_index: int) -> None:
@@ -449,10 +459,13 @@ class MainWindow(QMainWindow):
         gaps = len(self.session.access_gaps)
         text = f"Privilege posture: {priv.summary}"
         if gaps:
-            text += f" | {gaps} protected log(s) skipped — click 'Access Gaps' for least-privilege fixes."
+            text += (
+                f" | {gaps} protected log(s) skipped — click 'View Access Gaps' for least-privilege fixes."
+            )
             self.priv_banner.setProperty("role", "caution")
         else:
             self.priv_banner.setProperty("role", "ok")
+        self.gaps_jump_btn.setVisible(gaps > 0)
         self.priv_banner.setText(text)
         self.priv_banner.style().unpolish(self.priv_banner)
         self.priv_banner.style().polish(self.priv_banner)
@@ -466,8 +479,8 @@ class MainWindow(QMainWindow):
         pad = dlg.pad_spin.value()
         tz = local_timezone()
         self.session.incident_window = IncidentWindow(
-            start_utc=parse_user_timestamp(start_txt, default_tz=tz),
-            end_utc=parse_user_timestamp(end_txt, default_tz=tz),
+            start_utc=parse_user_timestamp(start_txt, default_tz=tz, end_of_period=False),
+            end_utc=parse_user_timestamp(end_txt, default_tz=tz, end_of_period=True),
             padding_minutes=pad,
         )
         self.time_bar.set_window_fields(start_txt, end_txt, pad)

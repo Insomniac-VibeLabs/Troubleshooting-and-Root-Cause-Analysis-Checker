@@ -152,8 +152,8 @@ def _apply_time_args(session: Session, args: argparse.Namespace) -> None:
     tz = parse_timezone_spec(getattr(args, "source_tz", "local"))
     if getattr(args, "source_tz", "local") != "local":
         session.set_source_timezone(tz)
-    start_dt = parse_user_timestamp(getattr(args, "start", ""), default_tz=tz)
-    end_dt = parse_user_timestamp(getattr(args, "end", ""), default_tz=tz)
+    start_dt = parse_user_timestamp(getattr(args, "start", ""), default_tz=tz, end_of_period=False)
+    end_dt = parse_user_timestamp(getattr(args, "end", ""), default_tz=tz, end_of_period=True)
     if start_dt or end_dt:
         session.set_incident_window(
             IncidentWindow(start_utc=start_dt, end_utc=end_dt, padding_minutes=getattr(args, "padding", 15))

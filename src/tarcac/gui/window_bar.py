@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -16,7 +15,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPushButton,
     QSpinBox,
     QTableWidgetItem,
@@ -27,10 +25,10 @@ from PySide6.QtWidgets import (
 from tarcac.core.time_utils import (
     IncidentWindow,
     local_offset_label,
-    local_timezone,
     parse_timezone_spec,
     parse_user_timestamp,
 )
+from tarcac.gui.datetime_picker import DateTimePicker
 
 TIMEZONE_CHOICES = (
     f"Local ({local_offset_label()})",
@@ -106,15 +104,13 @@ class TimeWindowBar(QFrame):
         row.setSpacing(8)
 
         row.addWidget(QLabel("Issue Started:"))
-        self.start_edit = QLineEdit()
-        self.start_edit.setPlaceholderText("YYYY-MM-DD HH:MM (local)")
-        self.start_edit.setFixedWidth(165)
+        self.start_edit = DateTimePicker("Pick date or type (e.g. 2026-12-31)", self)
+        self.start_edit.setFixedWidth(210)
         row.addWidget(self.start_edit)
 
         row.addWidget(QLabel("Resolved:"))
-        self.end_edit = QLineEdit()
-        self.end_edit.setPlaceholderText("blank = ongoing")
-        self.end_edit.setFixedWidth(145)
+        self.end_edit = DateTimePicker("Blank = ongoing", self)
+        self.end_edit.setFixedWidth(185)
         row.addWidget(self.end_edit)
 
         row.addWidget(QLabel("±min:"))
@@ -164,8 +160,8 @@ class TimeWindowBar(QFrame):
 
     def build_window(self) -> IncidentWindow:
         tz = parse_timezone_spec(self.current_tz_spec())
-        start_dt = parse_user_timestamp(self.start_edit.text(), default_tz=tz)
-        end_dt = parse_user_timestamp(self.end_edit.text(), default_tz=tz)
+        start_dt = parse_user_timestamp(self.start_edit.text(), default_tz=tz, end_of_period=False)
+        end_dt = parse_user_timestamp(self.end_edit.text(), default_tz=tz, end_of_period=True)
         return IncidentWindow(start_utc=start_dt, end_utc=end_dt, padding_minutes=self.pad_spin.value())
 
     def _emit_window(self) -> None:
@@ -187,32 +183,29 @@ class ScanWindowDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle("When Did the Issue Happen?")
-        self.resize(480, 230)
+        self.resize(520, 250)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(10)
 
         intro = QLabel(
-            "Optionally narrow the scan to when the problem started and resolved (in your local time "
-            f"{local_offset_label()}). Leave blank to inspect the last 24 hours."
+            "Optionally narrow the scan to when the problem started and resolved (local time "
+            f"{local_offset_label()}). Click either box for a calendar (with optional time) or type a "
+            "partial date like 2026, Dec 31, or 2h ago. Leave blank to inspect the last 24 hours."
         )
         intro.setWordWrap(True)
         intro.setProperty("role", "muted")
         layout.addWidget(intro)
 
-        now_hint = datetime.now(tz=local_timezone()).strftime("%Y-%m-%d %H:%M")
-
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Started (optional):"))
-        self.start_edit = QLineEdit()
-        self.start_edit.setPlaceholderText(f"e.g. {now_hint}")
+        self.start_edit = DateTimePicker("Click for calendar or type (e.g. 2026-12-31, 2h ago)", self)
         row1.addWidget(self.start_edit, 1)
         layout.addLayout(row1)
 
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Resolved (optional):"))
-        self.end_edit = QLineEdit()
-        self.end_edit.setPlaceholderText("Leave blank if ongoing")
+        self.end_edit = DateTimePicker("Leave blank if ongoing", self)
         row2.addWidget(self.end_edit, 1)
         layout.addLayout(row2)
 

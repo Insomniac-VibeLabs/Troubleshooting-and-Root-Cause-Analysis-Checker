@@ -180,10 +180,16 @@ QPushButton[role="ai"] {
 }
 QPushButton[role="ai"]:hover { background: $ai_hover; }
 QPushButton[role="ai"]:checked { background: $ai_hover; border: 2px solid $text; }
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QTimeEdit {
     background: $surface; color: $text; border: 1px solid $line; border-radius: 6px; padding: 5px 8px;
 }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border-color: $accent; }
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QTimeEdit:focus { border-color: $accent; }
+QCalendarWidget QWidget { alternate-background-color: $raised; background-color: $surface; color: $text; }
+QCalendarWidget QToolButton { color: $text; background-color: $raised; border-radius: 4px; padding: 4px 8px; }
+QCalendarWidget QToolButton:hover { background-color: $hover; }
+QCalendarWidget QAbstractItemView:enabled {
+    color: $text; background-color: $surface; selection-background-color: $accent; selection-color: $window;
+}
 QTabWidget::pane { border: 1px solid $line; background: $window; border-radius: 6px; }
 QTabBar::tab {
     background: $surface; color: $muted; padding: 9px 16px; border: none;

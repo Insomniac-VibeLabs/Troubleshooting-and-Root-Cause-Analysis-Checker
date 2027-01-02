@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -72,25 +73,13 @@ class LocalModelRunner:
 
     def __init__(self) -> None:
         self._lib: ctypes.CDLL | None = None
+        self._dll_dir_handle: Any = None
         self._loaded_file: str = ""
+        self._initialized: bool = False
 
-    def load_model(self, settings: LocalModelSettings) -> dict[str, Any]:
-        """Initialize the native runner and load ``settings.model_file``."""
-        lib_file = library_path()
-        if not lib_file.is_file():
-            raise log.Explained(
-                "The built-in local GGUF model runner (tarcac-llm) is not installed in this build.",
-                f"Missing {lib_file.name}",
-                hint="Build llm/ with CMake, use a packaged release, or connect Ollama / LM Studio instead.",
-            )
-        model_path = Path(settings.model_file)
-        if not settings.model_file or not model_path.is_file():
-            raise log.Explained("Select an existing .gguf model file before loading.")
-
-        lib = self._open_library(lib_file)
-        if lib.tarcac_llm_init(str(lib_file.parent).encode("utf-8"), int(settings.gpu_layers != 0)) != 0:
-            raise log.Explained("Could not initialize the local llama.cpp backend.")
-
+    @staticmethod
+    def _build_load_args(model_path: Path, settings: LocalModelSettings) -> list[str]:
+        gpu = "auto" if settings.gpu_layers < 0 else str(settings.gpu_layers)
         args = [
             "tarcac-llm",
             "--model",
@@ -101,13 +90,14 @@ class LocalModelRunner:
             "--ctx-size",
             str(max(2048, settings.context)),
             "--gpu-layers",
-            "auto" if settings.gpu_layers < 0 else str(settings.gpu_layers),
+            gpu,
         ]
         if settings.threads > 0:
             args.extend(["--threads", str(settings.threads)])
+        return args
 
-        c_args = (ctypes.c_char_p * len(args))(*(a.encode("utf-8") for a in args))
-        raw = lib.tarcac_llm_load(len(args), c_args)
+    @staticmethod
+    def _parse_load_reply(raw: bytes | None) -> dict[str, Any]:
         text = raw.decode("utf-8", "replace") if raw else ""
         try:
             info = json.loads(text)
@@ -115,15 +105,47 @@ class LocalModelRunner:
             raise log.Explained(f"Failed to load GGUF model: {clean_text(text, 300)}") from exc
         if isinstance(info, dict) and info.get("error"):
             raise log.Explained(f"Failed to load GGUF model: {clean_text(str(info['error']), 300)}")
-        self._loaded_file = str(model_path)
-        log.note("llm", f"Loaded local GGUF model ({model_path.name})")
         return info if isinstance(info, dict) else {}
+
+    def _ensure_initialized(self, lib_file: Path, use_gpu: bool) -> ctypes.CDLL:
+        lib = self._open_library(lib_file)
+        if not self._initialized:
+            if lib.tarcac_llm_init(str(lib_file.parent).encode("utf-8"), int(use_gpu)) != 0:
+                raise log.Explained("Could not initialize the local llama.cpp backend.")
+            self._initialized = True
+        return lib
+
+    def load_model(self, settings: LocalModelSettings) -> dict[str, Any]:
+        """Initialize the native runner and load ``settings.model_file``."""
+        lib_file = library_path()
+        if not lib_file.is_file():
+            raise log.Explained(
+                "The built-in local GGUF model runner (tarcac-llm) is not installed in this build.",
+                f"Missing {lib_file.name}",
+                hint="Use a packaged CI/release build, build llm/ with CMake, or connect Ollama / LM Studio instead.",
+            )
+        model_path = Path(settings.model_file)
+        if not settings.model_file or not model_path.is_file():
+            raise log.Explained("Select an existing .gguf model file before loading.")
+
+        resolved = str(model_path.resolve())
+        if self._lib is not None and self._loaded_file == resolved:
+            return {"status": "already_loaded", "model": model_path.name}
+
+        lib = self._ensure_initialized(lib_file, settings.gpu_layers != 0)
+        args = self._build_load_args(model_path, settings)
+        c_args = (ctypes.c_char_p * len(args))(*(a.encode("utf-8") for a in args))
+        info = self._parse_load_reply(lib.tarcac_llm_load(len(args), c_args))
+        self._loaded_file = resolved
+        log.note("llm", f"Loaded local GGUF model ({model_path.name})")
+        return info
 
     def complete(self, body: dict[str, Any]) -> dict[str, Any]:
         """Run a chat completions request payload directly against the loaded GGUF model."""
         if self._lib is None or not self._loaded_file:
             raise log.Explained("No local GGUF model is loaded.")
-        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req_body = {**body, "stream": False}
+        payload = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
         raw = self._lib.tarcac_llm_complete(payload)
         text = raw.decode("utf-8", "replace") if raw else ""
         try:
@@ -137,6 +159,9 @@ class LocalModelRunner:
     def _open_library(self, lib_file: Path) -> ctypes.CDLL:
         if self._lib is not None:
             return self._lib
+        add_dll_dir = getattr(os, "add_dll_directory", None)
+        if callable(add_dll_dir):
+            self._dll_dir_handle = add_dll_dir(str(lib_file.parent))
         lib = ctypes.CDLL(str(lib_file))
         lib.tarcac_llm_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
         lib.tarcac_llm_init.restype = ctypes.c_int

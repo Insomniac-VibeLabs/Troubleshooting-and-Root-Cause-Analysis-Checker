@@ -42,15 +42,28 @@ class _AiWorker(QThread):
         question: str,
         config: agent_local.InvestigationConfig,
         gguf_runner: agent_runner.LocalModelRunner | None,
+        gguf_settings: agent_runner.LocalModelSettings | None = None,
     ):
         super().__init__()
         self._session = session
         self._question = question
         self._config = config
         self._gguf_runner = gguf_runner
+        self._gguf_settings = gguf_settings
 
     def run(self) -> None:
         try:
+            if (
+                self._config.mode == "gguf"
+                and self._gguf_runner is not None
+                and self._gguf_settings is not None
+            ):
+                from pathlib import Path
+
+                self.progressed.emit(
+                    f"Loading local GGUF model ({Path(self._gguf_settings.model_file).name or 'model'})..."
+                )
+                self._gguf_runner.load_model(self._gguf_settings)
             answer = agent_local.investigate_session(
                 self._session,
                 self._question,
@@ -87,6 +100,7 @@ class AiPanel(QWidget):
         self.mode_combo = QComboBox()
         self.address_edit = QLineEdit("http://127.0.0.1:11434")
         self.browse_gguf_btn = QPushButton("Choose .gguf...")
+        self.model_lbl = QLabel("Model:")
         self.model_combo = QComboBox()
         self.refresh_btn = QPushButton("Refresh")
         self.api_key_edit = QLineEdit()
@@ -189,7 +203,7 @@ class AiPanel(QWidget):
         card_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.addWidget(QLabel("Model:"))
+        row2.addWidget(self.model_lbl)
         self.model_combo.setEditable(True)
         self.model_combo.setPlaceholderText("e.g. qwen2.5:14b or llama3.1")
         row2.addWidget(self.model_combo, 2)
@@ -237,6 +251,8 @@ class AiPanel(QWidget):
     def _on_mode_changed(self, text: str) -> None:
         is_gguf = self._is_local_gguf()
         self.browse_gguf_btn.setVisible(is_gguf)
+        self.model_lbl.setVisible(not is_gguf)
+        self.model_combo.setVisible(not is_gguf)
         self.refresh_btn.setVisible(not is_gguf)
         self.api_key_edit.setVisible(not is_gguf)
         self.allow_remote.setVisible(not is_gguf)
@@ -260,6 +276,7 @@ class AiPanel(QWidget):
             self.address_edit.setText(path)
             self._gguf_settings.model_file = path
             self._gguf_settings.save()
+            self.status_lbl.setText("Local GGUF model selected. Click Run AI to load and investigate.")
 
     def _refresh_models(self) -> None:
         try:
@@ -292,14 +309,11 @@ class AiPanel(QWidget):
         config: Any
         live_ok = self.allow_live_check.isChecked()
         raw_ok = self.raw_data_check.isChecked()
+        gguf_settings: agent_runner.LocalModelSettings | None = None
         if is_gguf:
             self._gguf_settings.model_file = self.address_edit.text().strip()
-            try:
-                self._gguf_runner.load_model(self._gguf_settings)
-            except Exception as exc:  # noqa: BLE001
-                log.failed("ai", "Loading local GGUF model", exc)
-                self._on_error("Local Model Error", str(exc), exc, getattr(exc, "hint", ""))
-                return
+            self._gguf_settings.save()
+            gguf_settings = self._gguf_settings
             config = agent_local.InvestigationConfig(
                 mode="gguf",
                 model="Local GGUF",
@@ -331,6 +345,7 @@ class AiPanel(QWidget):
             self.prompt_edit.text(),
             config,
             self._gguf_runner if is_gguf else None,
+            gguf_settings=gguf_settings,
         )
         self._worker.progressed.connect(self.status_lbl.setText)
         self._worker.finished_ok.connect(self._on_ai_done)

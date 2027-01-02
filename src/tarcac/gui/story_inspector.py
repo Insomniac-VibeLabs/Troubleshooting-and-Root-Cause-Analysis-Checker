@@ -1,12 +1,13 @@
 # Copyright (c) 2026 Stephan Busch and Insomniac-VibeLabs
 # SPDX-License-Identifier: MIT
 
-"""Story Graph inspector: explains the selected event and lists every related event to pivot to."""
+"""Story Graph inspector: shows probable Root Cause & Fix, explains the selected event, and lists related events."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -46,7 +47,7 @@ def _compact_offset(offset_seconds: float | None) -> str:
 
 
 class StoryInspector(QWidget):
-    """Right-hand pane of the Story Graph tab: selected-event explanation and related-event list."""
+    """Right-hand pane of the Story Graph tab: Root Cause & Fix, selected event, and related events."""
 
     recenter_requested = Signal(str, int)
     open_log_requested = Signal(str, int)
@@ -59,6 +60,12 @@ class StoryInspector(QWidget):
         self._selected: StoryNode | None = None
         self._related: list[tuple[str, LogEvent]] = []
 
+        self.rca_card = QFrame(self)
+        self.rca_text = QPlainTextEdit(self)
+        self.why_lbl = QLabel("Build a story from Overview to see the probable root cause and fix.")
+        self.fix_lbl = QLabel("")
+        self.guide_lbl = QLabel("")
+
         self.title_lbl = QLabel("SELECTED EVENT")
         self.role_lbl = QLabel("Nothing selected")
         self.relation_lbl = QLabel("Build a story from Overview, then click any box on the graph.")
@@ -66,16 +73,38 @@ class StoryInspector(QWidget):
         self.message_box = QPlainTextEdit()
         self.recenter_btn = QPushButton("Make This the Focus Event")
         self.open_log_btn = QPushButton("Open in Log Explorer")
-        self.ask_ai_btn = QPushButton("Ask AI About This Chain")
+        self.ask_ai_btn = QPushButton("Ask AI for Root Cause && Fix")
         self.related_lbl = QLabel("RELATED EVENTS")
         self.related_hint = QLabel("Click to inspect  ·  double-click to make it the focus event")
         self.related_tree = QTreeWidget()
         self._build_layout()
 
+    def _build_rca_card(self) -> QFrame:
+        self.rca_card.setProperty("role", "card")
+        card_layout = QVBoxLayout(self.rca_card)
+        card_layout.setContentsMargins(10, 8, 10, 8)
+        card_layout.setSpacing(4)
+
+        hdr = QLabel("ROOT CAUSE (WHY) & HOW TO FIX")
+        hdr.setProperty("role", "section")
+        hdr.setTextFormat(Qt.TextFormat.PlainText)
+        card_layout.addWidget(hdr)
+
+        self.rca_text.setReadOnly(True)
+        self.rca_text.setMinimumHeight(110)
+        self.rca_text.setMaximumHeight(165)
+        self.rca_text.setPlaceholderText(
+            "Build a story from Overview to see the probable root cause and fix."
+        )
+        card_layout.addWidget(self.rca_text)
+        return self.rca_card
+
     def _build_layout(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 0, 0, 0)
         layout.setSpacing(6)
+
+        layout.addWidget(self._build_rca_card())
 
         self.title_lbl.setProperty("role", "section")
         self.role_lbl.setProperty("role", "heading")
@@ -86,7 +115,7 @@ class StoryInspector(QWidget):
             lbl.setTextFormat(Qt.TextFormat.PlainText)  # log text is never rendered as HTML
         self.message_box.setReadOnly(True)
         self.message_box.setFont(mono(9))
-        self.message_box.setMaximumHeight(64)
+        self.message_box.setMaximumHeight(58)
 
         self.recenter_btn.setProperty("role", "primary")
         self.recenter_btn.setToolTip(_RECENTER_TIP)
@@ -109,7 +138,7 @@ class StoryInspector(QWidget):
         self.related_tree.setUniformRowHeights(True)
         self.related_tree.setColumnWidth(0, 110)
         self.related_tree.setColumnWidth(1, 170)
-        self.related_tree.setMinimumHeight(150)
+        self.related_tree.setMinimumHeight(130)
         self.related_tree.itemSelectionChanged.connect(self._on_related_selected)
         self.related_tree.itemDoubleClicked.connect(self._on_related_activated)
 
@@ -123,9 +152,27 @@ class StoryInspector(QWidget):
 
     # ------------------------------------------------------------------ public API
     def set_report(self, report: PivotReport) -> None:
-        """Load a new story: list its related events and select the focus event."""
+        """Load a new story: show its Root Cause & Fix guidance, list related events, and select focus."""
         self._report = report
         self._related = report.related_events()
+        why_txt = f"Why: {report.probable_cause or report.why_summary}"
+        self.why_lbl.setText(why_txt)
+        parts = [why_txt]
+        if report.recommended_fixes:
+            fixes = "\n".join(f"  {i}. {step}" for i, step in enumerate(report.recommended_fixes, start=1))
+            fix_txt = f"How to fix / verify:\n{fixes}"
+            self.fix_lbl.setText(fix_txt)
+            parts.append(fix_txt)
+        else:
+            self.fix_lbl.setText("")
+        if report.investigation_steps:
+            steps = "\n".join(f"  • {step}" for step in report.investigation_steps)
+            guide_txt = f"Lead the investigation:\n{steps}"
+            self.guide_lbl.setText(guide_txt)
+            parts.append(guide_txt)
+        else:
+            self.guide_lbl.setText("")
+        self.rca_text.setPlainText("\n\n".join(parts))
         self._fill_related_tree()
         focus = report.pivot_event
         self.show_node(make_story_node("PIVOT", "pivot", focus, focus))
