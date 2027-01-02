@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import sys
 import tempfile
@@ -38,13 +39,15 @@ from PySide6.QtWidgets import (
 
 from tarcac import __version__, credits, log, paths
 from tarcac.core import privilege
-from tarcac.core.pivot import PivotReport, StoryNode
+from tarcac.core.models import clean_text
+from tarcac.core.pivot import AFTER_WINDOW_SECONDS, BEFORE_WINDOW_SECONDS, PivotReport, StoryNode
 from tarcac.core.session import Session
 from tarcac.core.time_utils import IncidentWindow, local_timezone, parse_user_timestamp
 from tarcac.gui.ai_panel import AiPanel
 from tarcac.gui.feedback import ErrorFeedbackDialog, LogWindow
 from tarcac.gui.overview_pane import OverviewPane
 from tarcac.gui.story_graph import StoryGraphWidget
+from tarcac.gui.story_inspector import StoryInspector
 from tarcac.gui.theme import (
     app_icon,
     app_logo_pixmap,
@@ -59,6 +62,25 @@ _TAB_OVERVIEW = 0
 _TAB_STORY = 1
 _TAB_SOURCES = 2
 _TAB_EXPLORER = 3
+_TOOLBAR_LOGO_PX = 38
+_STORY_HELP = (
+    "The Story Graph is built from the event you are investigating, called the FOCUS EVENT "
+    "(the red box). TARCAC then searches every collected log in four passes:\n\n"
+    f"1. BEFORE (amber): warnings/errors in the {BEFORE_WINDOW_SECONDS // 60} minutes before the focus event. "
+    "These are candidate causes or early warning signs. The earliest one is marked EARLIEST CLUE.\n"
+    f"2. AFTER (blue): warnings/errors in the {AFTER_WINDOW_SECONDS} seconds after it. These are usually "
+    "knock-on effects (symptoms), not causes.\n"
+    "3. SAME COMPONENT (purple, bottom row): events at any time that name the same driver, device, "
+    "executable, or service as the focus event.\n"
+    "4. SAME EVENT, OTHER TIMES (Related events list): repeats of the same program and event ID, so you can "
+    "tell a one-off from a recurring fault.\n\n"
+    "Arrows follow time order and the labels show the gap between events (e.g. +1.7s).\n\n"
+    "'Pivot' means building a story around one event. 'Make This the Focus Event' (or double-clicking a box "
+    "or a Related event) re-pivots: the story is rebuilt so that event becomes the new red FOCUS EVENT, "
+    "and everything else is re-sorted into before/after/same component around it. Use '◀ Back' to return.\n\n"
+    "Timing alone does not prove cause. Treat BEFORE events as leads to check, and use 'Ask AI About This "
+    "Chain' to have your AI agent read the raw logs around them."
+)
 
 
 class _ScanWorker(QThread):
@@ -104,8 +126,8 @@ class MainWindow(QMainWindow):
         self.session = Session()
         self._log_window = LogWindow(self)
         self._worker: _ScanWorker | None = None
-        self._selected_story_node: StoryNode | None = None
         self._current_pivot: PivotReport | None = None
+        self._pivot_history: list[PivotReport] = []
 
         self.ai_toolbar_btn = QPushButton("Investigate with AI")
         self.priv_banner = QLabel("")
@@ -116,9 +138,12 @@ class MainWindow(QMainWindow):
         self.ai_panel = AiPanel(self.session, self.show_error, self._refresh_views, self)
         self.why_banner = QLabel(
             "Select any problem in Overview and click 'Pivot & Open Story Graph' (or pick a cluster below) "
-            "to trace preceding causes and cascading symptoms across all logs."
+            "to see what happened before it, what it set off, and what else mentions the same component."
         )
+        self.story_back_btn = QPushButton("◀ Back")
+        self.story_path_lbl = QLabel("")
         self.story_graph = StoryGraphWidget(self._theme_name, self)
+        self.story_inspector = StoryInspector(self)
         self.timeline_table = QTableWidget(0, 5)
         self.timeline_detail = QPlainTextEdit()
         self.sources_sub = QTabWidget()
@@ -143,11 +168,12 @@ class MainWindow(QMainWindow):
         brand_row = QHBoxLayout(brand_box)
         brand_row.setContentsMargins(4, 0, 12, 0)
         brand_row.setSpacing(8)
-        logo_pm = app_logo_pixmap(28)
+        logo_pm = app_logo_pixmap(_TOOLBAR_LOGO_PX)
         if not logo_pm.isNull():
             logo_lbl = QLabel(brand_box)
             logo_lbl.setPixmap(logo_pm)
-            logo_lbl.setFixedSize(28, 28)
+            logo_lbl.setFixedSize(_TOOLBAR_LOGO_PX, _TOOLBAR_LOGO_PX)
+            logo_lbl.setToolTip("TARCAC — Troubleshooting & Root Cause Analysis Checker")
             brand_row.addWidget(logo_lbl)
         brand = QLabel("TARCAC", brand_box)
         brand.setProperty("role", "heading")
@@ -195,7 +221,7 @@ class MainWindow(QMainWindow):
         self.time_bar.timezone_changed.connect(self._on_tz_changed)
         root.addWidget(self.time_bar)
 
-        self.overview_pane.pivot_requested.connect(self._pivot_finding_id)
+        self.overview_pane.pivot_requested.connect(self.open_story_for_finding)
         self.overview_pane.raw_log_requested.connect(self._jump_to_log_line)
         self.overview_pane.ai_finding_requested.connect(self._ask_ai_finding)
         self.overview_pane.ai_raw_requested.connect(self._open_ai_raw)
@@ -222,30 +248,32 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         self.why_banner.setWordWrap(True)
+        self.why_banner.setTextFormat(Qt.TextFormat.PlainText)
         self.why_banner.setProperty("role", "caution")
         layout.addWidget(self.why_banner)
+        layout.addLayout(self._build_story_nav())
 
         splitter = QSplitter(Qt.Orientation.Vertical)
+        graph_split = QSplitter(Qt.Orientation.Horizontal)
         self.story_graph.node_selected.connect(self._on_story_node_selected)
-        splitter.addWidget(self.story_graph)
+        self.story_graph.node_activated.connect(self._on_story_node_activated)
+        self.story_inspector.recenter_requested.connect(self._recenter_story)
+        self.story_inspector.open_log_requested.connect(self._jump_to_log_line)
+        self.story_inspector.ask_ai_requested.connect(self._ask_ai_story)
+        self.story_inspector.event_highlighted.connect(self.story_graph.select_event)
+        graph_split.addWidget(self.story_graph)
+        graph_split.addWidget(self.story_inspector)
+        graph_split.setStretchFactor(0, 3)
+        graph_split.setStretchFactor(1, 2)
+        graph_split.setSizes([820, 480])
+        splitter.addWidget(graph_split)
 
         bottom = QWidget()
         b_layout = QVBoxLayout(bottom)
         b_layout.setContentsMargins(0, 0, 0, 0)
-
-        node_actions = QHBoxLayout()
-        repivot_btn = QPushButton("Re-Pivot on Selected Node")
-        repivot_btn.clicked.connect(self._repivot_selected_node)
-        jump_log_btn = QPushButton("Inspect Node in Log Explorer")
-        jump_log_btn.clicked.connect(self._jump_selected_node_to_log)
-        ai_story_btn = QPushButton("Ask AI About This Chain")
-        ai_story_btn.setProperty("role", "ai")
-        ai_story_btn.clicked.connect(self._ask_ai_story)
-        node_actions.addWidget(repivot_btn)
-        node_actions.addWidget(jump_log_btn)
-        node_actions.addWidget(ai_story_btn)
-        node_actions.addStretch(1)
-        b_layout.addLayout(node_actions)
+        clusters_lbl = QLabel("INCIDENT CLUSTERS — bursts of related errors; select one to build its story")
+        clusters_lbl.setProperty("role", "section")
+        b_layout.addWidget(clusters_lbl)
 
         sub_split = QSplitter(Qt.Orientation.Horizontal)
         self.timeline_table.setHorizontalHeaderLabels(
@@ -265,9 +293,27 @@ class MainWindow(QMainWindow):
         b_layout.addWidget(sub_split, 1)
 
         splitter.addWidget(bottom)
-        splitter.setSizes([320, 280])
+        splitter.setSizes([520, 170])
         layout.addWidget(splitter, 1)
         return page
+
+    def _build_story_nav(self) -> QHBoxLayout:
+        nav = QHBoxLayout()
+        nav.setSpacing(8)
+        self.story_back_btn.setProperty("role", "subtle")
+        self.story_back_btn.setToolTip("Return to the previous focus event")
+        self.story_back_btn.setEnabled(False)
+        self.story_back_btn.clicked.connect(self._story_back)
+        nav.addWidget(self.story_back_btn)
+        self.story_path_lbl.setProperty("role", "muted")
+        self.story_path_lbl.setWordWrap(True)
+        self.story_path_lbl.setTextFormat(Qt.TextFormat.RichText)
+        nav.addWidget(self.story_path_lbl, 1)
+        help_btn = QPushButton("How is this graph built?")
+        help_btn.setProperty("role", "subtle")
+        help_btn.clicked.connect(self._show_story_help)
+        nav.addWidget(help_btn)
+        return nav
 
     def _build_sources_tab(self) -> QWidget:
         page = QWidget()
@@ -485,7 +531,13 @@ class MainWindow(QMainWindow):
         self._refresh_timeline_table()
         self._refresh_sources_tables()
 
-    def _pivot_finding_id(self, fid: str) -> None:
+    @property
+    def current_story(self) -> PivotReport | None:
+        """The Story Graph currently shown (``None`` until a problem has been pivoted)."""
+        return self._current_pivot
+
+    def open_story_for_finding(self, fid: str) -> None:
+        """Build a fresh Story Graph for finding ``fid`` and switch to the Story Graph tab."""
         if not fid:
             return
         pivot = self.session.pivot_finding(fid)
@@ -498,48 +550,75 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(_TAB_STORY)
 
     def _display_pivot(self, pivot: PivotReport) -> None:
-        self._current_pivot = pivot
-        self._selected_story_node = None
-        self.why_banner.setText(f"Root-Cause Chain: {pivot.why_summary}")
-        self.story_graph.render_report(pivot)
-        lines = [
-            f"Pivot Event: [{pivot.pivot_event.source_name}:{pivot.pivot_event.line_number}] "
-            f"{pivot.pivot_event.program}",
-            pivot.pivot_event.message,
-            "",
-            f"Preceding warning/error events ({len(pivot.preceding_events)}):",
-            *(
-                f"  [{e.source_name}:{e.line_number}] {e.program}: {e.message[:200]}"
-                for e in pivot.preceding_events
-            ),
-            "",
-            f"Related cross-log entity matches ({len(pivot.entity_matches)}):",
-            *(
-                f"  [{e.source_name}:{e.line_number}] {e.program}: {e.message[:200]}"
-                for e in pivot.entity_matches
-            ),
-        ]
-        self.timeline_detail.setPlainText("\n".join(lines))
+        """Start a fresh story centered on ``pivot`` (clears the Back history)."""
+        self._pivot_history = [pivot]
+        self._render_story(pivot)
 
-    def _on_story_node_selected(self, node: object) -> None:
-        if not isinstance(node, StoryNode):
+    def _recenter_story(self, source_id: str, line_number: int) -> None:
+        """Make another event the focus: rebuild the story around it and remember the path for Back."""
+        pivot = self.session.pivot_event(source_id, line_number)
+        if pivot is None:
+            self.statusBar().showMessage("That event is no longer in the collected logs.")
             return
-        self._selected_story_node = node
-        self.timeline_detail.setPlainText(
-            f"Selected Story Node [{node.role.upper()}]\n"
-            f"Source: {node.source_name}:{node.line_number} ({node.program})\n"
-            f"Timestamp: {node.timestamp}\n"
-            f"Event ID: {node.event_id or 'n/a'}\n\n"
-            f"{node.detail}"
+        self._pivot_history.append(pivot)
+        self._render_story(pivot)
+        self.statusBar().showMessage(
+            f"Story re-centered on {pivot.pivot_event.program}. Boxes now show what happened before/after "
+            "THIS event. Use '◀ Back' to return."
         )
 
-    def _repivot_selected_node(self) -> None:
-        if self._selected_story_node is None:
+    def _story_back(self) -> None:
+        if len(self._pivot_history) < 2:
             return
-        node = self._selected_story_node
-        pivot = self.session.pivot_event(node.source_id, node.line_number)
-        if pivot:
-            self._display_pivot(pivot)
+        self._pivot_history.pop()
+        self._render_story(self._pivot_history[-1])
+        self.statusBar().showMessage("Returned to the previous focus event.")
+
+    def _render_story(self, pivot: PivotReport) -> None:
+        self._current_pivot = pivot
+        self.why_banner.setText(f"What TARCAC found around the focus event: {pivot.why_summary}")
+        self.story_graph.render_report(pivot)
+        self.story_inspector.set_report(pivot)
+        self.story_back_btn.setEnabled(len(self._pivot_history) > 1)
+        self.story_path_lbl.setText(self._story_path_html())
+        self.timeline_detail.setPlainText(self._story_text(pivot))
+
+    def _story_path_html(self) -> str:
+        steps = []
+        for idx, report in enumerate(self._pivot_history):
+            ev = report.pivot_event
+            when = ev.timestamp.strftime("%H:%M:%S") if ev.timestamp else "?"
+            text = html.escape(f"{clean_text(ev.program, 36)} @ {when}")  # log text is never rendered as HTML
+            steps.append(f"<b>{text}</b>" if idx == len(self._pivot_history) - 1 else text)
+        return "Investigation path: " + " &nbsp;&rarr;&nbsp; ".join(steps)
+
+    @staticmethod
+    def _story_text(pivot: PivotReport) -> str:
+        sections = [
+            (f"Before (last {BEFORE_WINDOW_SECONDS // 60} min)", pivot.preceding_events),
+            (f"After (next {AFTER_WINDOW_SECONDS} s)", pivot.following_events),
+            ("Same component", pivot.entity_matches),
+            ("Same event, other times", pivot.recurrences),
+        ]
+        lines = [
+            f"Focus event: [{pivot.pivot_event.source_name}:{pivot.pivot_event.line_number}] {pivot.pivot_event.program}",
+            pivot.pivot_event.message,
+        ]
+        for title, events in sections:
+            lines += ["", f"{title} ({len(events)}):"]
+            lines += [f"  [{e.source_name}:{e.line_number}] {e.program}: {e.message[:200]}" for e in events]
+        return "\n".join(lines)
+
+    def _on_story_node_selected(self, node: object) -> None:
+        if isinstance(node, StoryNode):
+            self.story_inspector.show_node(node)
+
+    def _on_story_node_activated(self, node: object) -> None:
+        if isinstance(node, StoryNode) and node.role != "pivot":
+            self._recenter_story(node.source_id, node.line_number)
+
+    def _show_story_help(self) -> None:
+        QMessageBox.information(self, "How the Story Graph is built", _STORY_HELP)
 
     def _jump_to_log_line(self, source_id: str, line_number: int) -> None:
         try:
@@ -553,11 +632,6 @@ class MainWindow(QMainWindow):
             rendered.append(f"{prefix} {num:>6}: {text}")
         self.search_results.setPlainText("\n".join(rendered))
         self.tabs.setCurrentIndex(_TAB_EXPLORER)
-
-    def _jump_selected_node_to_log(self) -> None:
-        if self._selected_story_node is None:
-            return
-        self._jump_to_log_line(self._selected_story_node.source_id, self._selected_story_node.line_number)
 
     def _refresh_timeline_table(self) -> None:
         self.timeline_table.setSortingEnabled(False)

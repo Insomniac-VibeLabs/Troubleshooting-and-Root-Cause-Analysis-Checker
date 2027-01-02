@@ -30,7 +30,19 @@ TARCAC ships with provider-scoped deterministic offline rules covering:
 
 **Incident Window & Timezone Correlation:** Use the top bar (or CLI `--start`, `--end`, `--padding`, `--source-tz`) to tell TARCAC when an issue started and resolved, and which timezone naive machine-local logs came from so they align accurately with UTC/Zulu logs (Windows Event XML, journald).
 
-**Story Graph & Pivoting:** Click any metric card on **Overview** to jump straight to filtered/sorted results. Double-click any finding or click **Pivot Across Logs & Show Story Graph** to trace preceding causes, cascading symptoms, and shared drivers/services/devices across all logs in an interactive node graph (exportable to Mermaid).
+**Story Graph & Pivoting:** Click any metric card on **Overview** to jump straight to filtered/sorted results. Select a problem and click **Pivot & Open Story Graph** (or pick an incident cluster on the Story Graph tab) to build a story around it.
+
+*How the Story Graph is derived.* "Pivoting" means building a story around one event, the **FOCUS EVENT** (red box). When a problem matched several times, the most severe and most recent occurrence becomes the focus. TARCAC then searches every collected log in four deterministic passes:
+
+| Colour / label | How it is found | What it usually means |
+| --- | --- | --- |
+| Amber **BEFORE** (the earliest is **EARLIEST CLUE**) | Warnings/errors in the 5 minutes before the focus event | Candidate causes or early warning signs |
+| Red **FOCUS EVENT** | The event you are investigating | Everything else is arranged around it |
+| Blue **AFTER** | Warnings/errors in the 90 seconds after the focus event | Knock-on effects (symptoms), not causes |
+| Purple **SAME COMPONENT** (bottom row) | Events at any time naming the same driver, device, executable, or service | Cross-log evidence about the same component |
+| **SAME EVENT, OTHER TIMES** (Related events list) | Same program and event ID at other times | Tells a recurring fault from a one-off |
+
+Arrows follow time order and their labels show the gap between events (for example `+1.7s`). Click any box (or any row in **Related events**) to see a plain-English explanation in the right-hand **Selected event** pane. **Make This the Focus Event** (or double-clicking a box or a related event) *re-pivots*: the story is rebuilt so that event becomes the new red focus event and everything else is re-sorted around it. The **Investigation path** shows every focus event you have visited, and **◀ Back** returns to the previous one. Click **How is this graph built?** for the same explanation inside the app. Timing alone does not prove cause, so treat BEFORE events as leads and use **Ask AI About This Chain** to have your AI agent read the raw logs around them. Graphs export to Mermaid via **Copy Graph as Mermaid**.
 
 ## 4. AI Agent of Choice & Opt-In Read-Only Live Inspection
 
