@@ -23,6 +23,25 @@ _ISO_LINE = re.compile(
     r"(?:(?P<prog>[A-Za-z0-9_.\-/]{1,48})(?:\[\d+\])?:\s+)?(?P<msg>.*)$",
     re.IGNORECASE,
 )
+_PREFIXED_ISO_LINE = re.compile(
+    r"^(?:(?P<slvl>[EWICDFTV])\s+)?\[?"
+    r"(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)"
+    r"\]?\s+"
+    r"(?:(?P<lvl>TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|CRIT(?:ICAL)?|FATAL|ALERT|EMERG)\s+)?"
+    r"(?:\[(?P<bprog>[A-Za-z0-9_.\-]{2,48})\]:?\s+)?(?P<msg>.*)$",
+    re.IGNORECASE,
+)
+_SHORT_LEVEL_MAP: dict[str, str] = {
+    "c": "critical",
+    "f": "fatal",
+    "e": "error",
+    "w": "warning",
+    "i": "info",
+    "d": "debug",
+    "t": "trace",
+    "v": "debug",
+}
+_SPACE_OFFSET_RE = re.compile(r"\s+([+-]\d{2}:?\d{2}|Z)$")
 _SYSLOG_3164 = re.compile(
     r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
     r"(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
@@ -101,7 +120,7 @@ def parse_timestamp_with_origin(
     if text.isdigit():
         return _from_epoch(float(text)), "utc"
     tz = naive_tz or local_timezone()
-    normalized = text.replace(",", ".").replace("Z", "+00:00")
+    normalized = _SPACE_OFFSET_RE.sub(r"\1", text.replace(",", ".")).replace("Z", "+00:00")
     try:
         dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is not None:
@@ -318,6 +337,24 @@ def _parse_text_line(
             line_number=line_number,
             timestamp=ts,
             severity=map_severity(iso.group("lvl"), msg),
+            program=prog,
+            message=msg,
+            event_id=_extract_event_id(msg),
+            raw_excerpt=clean_text(line, 400),
+            tz_origin=tz_origin,
+        )
+    prefixed = _PREFIXED_ISO_LINE.match(line)
+    if prefixed:
+        msg = clean_text(prefixed.group("msg"), MAX_MESSAGE_LEN)
+        raw_lvl = prefixed.group("lvl") or _SHORT_LEVEL_MAP.get((prefixed.group("slvl") or "").lower())
+        prog = clean_text(prefixed.group("bprog") or default_program, 80)
+        ts, tz_origin = parse_timestamp_with_origin(prefixed.group("ts"), naive_tz=naive_tz)
+        return LogEvent(
+            source_id=source_id,
+            source_name=source_name,
+            line_number=line_number,
+            timestamp=ts,
+            severity=map_severity(raw_lvl, msg),
             program=prog,
             message=msg,
             event_id=_extract_event_id(msg),

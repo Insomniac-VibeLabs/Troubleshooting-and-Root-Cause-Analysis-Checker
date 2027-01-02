@@ -73,7 +73,7 @@ DeepSource (`.deepsource.toml`) and SonarQube Cloud (`.sonarcloud.properties`) a
 | `src/tarcac/agent/server.py` | MCP stdio server (`tarcac agent`) reading only explicitly shared redacted sessions |
 | `src/tarcac/log.py` | In-memory diagnostic log, `Explained` error class, and `format_ai_bug_report` Markdown exporter |
 | `src/tarcac/credits.py` | Copyright (`Stephan Busch and Insomniac-VibeLabs`) and third-party open-source project credits shown in **About** |
-| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `overview_pane.py`, `theme.py`, `feedback.py`, `ai_panel.py`, `story_graph.py`, `story_inspector.py`, `window_bar.py`); icons in `src/tarcac/data/icons/` (`logo.svg` full detail for ≥ 64 px, `logo_small.svg` bold variant for ≤ 48 px) |
+| `src/tarcac/gui/` | PySide6 desktop GUI (`app.py`, `overview_pane.py`, `theme.py`, `feedback.py`, `ai_panel.py`, `datetime_picker.py`, `story_graph.py`, `story_inspector.py`, `window_bar.py`); icons in `src/tarcac/data/icons/` (`logo.svg` full detail for ≥ 64 px, `logo_small.svg` bold variant for ≤ 48 px) |
 | `src/tarcac/cli.py` | Headless CLI (`scan`, `analyze`, `collect`, `agent`, `selftest`, `--start`/`--end`/`--source-tz`, `--diagnostic-log`) |
 | `llm/` | Pinned C++ `llama.cpp` wrapper (`tarcac_llm.cpp`) with no open network sockets |
 | `packaging/` | PyInstaller spec (`tarcac.spec`), icon generator, and Windows/Linux portable smoke tests |
