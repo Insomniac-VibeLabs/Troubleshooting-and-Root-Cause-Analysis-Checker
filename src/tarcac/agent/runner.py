@@ -77,6 +77,44 @@ class LocalModelRunner:
         self._loaded_file: str = ""
         self._initialized: bool = False
 
+    @staticmethod
+    def _build_load_args(model_path: Path, settings: LocalModelSettings) -> list[str]:
+        gpu = "auto" if settings.gpu_layers < 0 else str(settings.gpu_layers)
+        args = [
+            "tarcac-llm",
+            "--model",
+            str(model_path),
+            "--offline",
+            "--parallel",
+            "1",
+            "--ctx-size",
+            str(max(2048, settings.context)),
+            "--gpu-layers",
+            gpu,
+        ]
+        if settings.threads > 0:
+            args.extend(["--threads", str(settings.threads)])
+        return args
+
+    @staticmethod
+    def _parse_load_reply(raw: bytes | None) -> dict[str, Any]:
+        text = raw.decode("utf-8", "replace") if raw else ""
+        try:
+            info = json.loads(text)
+        except ValueError as exc:
+            raise log.Explained(f"Failed to load GGUF model: {clean_text(text, 300)}") from exc
+        if isinstance(info, dict) and info.get("error"):
+            raise log.Explained(f"Failed to load GGUF model: {clean_text(str(info['error']), 300)}")
+        return info if isinstance(info, dict) else {}
+
+    def _ensure_initialized(self, lib_file: Path, use_gpu: bool) -> ctypes.CDLL:
+        lib = self._open_library(lib_file)
+        if not self._initialized:
+            if lib.tarcac_llm_init(str(lib_file.parent).encode("utf-8"), int(use_gpu)) != 0:
+                raise log.Explained("Could not initialize the local llama.cpp backend.")
+            self._initialized = True
+        return lib
+
     def load_model(self, settings: LocalModelSettings) -> dict[str, Any]:
         """Initialize the native runner and load ``settings.model_file``."""
         lib_file = library_path()
@@ -94,39 +132,13 @@ class LocalModelRunner:
         if self._lib is not None and self._loaded_file == resolved:
             return {"status": "already_loaded", "model": model_path.name}
 
-        lib = self._open_library(lib_file)
-        if not self._initialized:
-            if lib.tarcac_llm_init(str(lib_file.parent).encode("utf-8"), int(settings.gpu_layers != 0)) != 0:
-                raise log.Explained("Could not initialize the local llama.cpp backend.")
-            self._initialized = True
-
-        args = [
-            "tarcac-llm",
-            "--model",
-            str(model_path),
-            "--offline",
-            "--parallel",
-            "1",
-            "--ctx-size",
-            str(max(2048, settings.context)),
-            "--gpu-layers",
-            "auto" if settings.gpu_layers < 0 else str(settings.gpu_layers),
-        ]
-        if settings.threads > 0:
-            args.extend(["--threads", str(settings.threads)])
-
+        lib = self._ensure_initialized(lib_file, settings.gpu_layers != 0)
+        args = self._build_load_args(model_path, settings)
         c_args = (ctypes.c_char_p * len(args))(*(a.encode("utf-8") for a in args))
-        raw = lib.tarcac_llm_load(len(args), c_args)
-        text = raw.decode("utf-8", "replace") if raw else ""
-        try:
-            info = json.loads(text)
-        except ValueError as exc:
-            raise log.Explained(f"Failed to load GGUF model: {clean_text(text, 300)}") from exc
-        if isinstance(info, dict) and info.get("error"):
-            raise log.Explained(f"Failed to load GGUF model: {clean_text(str(info['error']), 300)}")
+        info = self._parse_load_reply(lib.tarcac_llm_load(len(args), c_args))
         self._loaded_file = resolved
         log.note("llm", f"Loaded local GGUF model ({model_path.name})")
-        return info if isinstance(info, dict) else {}
+        return info
 
     def complete(self, body: dict[str, Any]) -> dict[str, Any]:
         """Run a chat completions request payload directly against the loaded GGUF model."""

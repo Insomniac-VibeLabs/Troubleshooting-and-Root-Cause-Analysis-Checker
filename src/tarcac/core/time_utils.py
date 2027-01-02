@@ -151,20 +151,25 @@ def _optional_year(tokens: list[str], now_year: int) -> int:
     return now_year
 
 
+def _month_first_date(month: int, second: str, year: int, count: int) -> tuple[date, str]:
+    num = int(second)
+    if count == 2 and len(second) == 4:
+        return date(num, month, 1), "month"
+    return date(year, month, num), "day"
+
+
 def _parse_named_date(text: str, now_year: int) -> tuple[date, str] | None:
     """Parse month-name forms like 'Dec 2026', 'Dec 31', 'Dec 31 2026', or '31 Dec 2026'."""
-    tokens = [t for t in text.replace(",", " ").split() if t]
-    if not 2 <= len(tokens) <= 3:
+    tokens = text.replace(",", " ").split()
+    if len(tokens) not in (2, 3):
         return None
-    t0, t1 = tokens[0].lower(), tokens[1].lower()
     year = _optional_year(tokens, now_year)
-    if t0 in _MONTH_NAMES and tokens[1].isdigit():
-        month, num = _MONTH_NAMES[t0], int(tokens[1])
-        if len(tokens) == 2 and len(tokens[1]) == 4:
-            return date(num, month, 1), "month"
-        return date(year, month, num), "day"
-    if tokens[0].isdigit() and t1 in _MONTH_NAMES:
-        return date(year, _MONTH_NAMES[t1], int(tokens[0])), "day"
+    m0 = _MONTH_NAMES.get(tokens[0].lower())
+    if m0 is not None and tokens[1].isdigit():
+        return _month_first_date(m0, tokens[1], year, len(tokens))
+    m1 = _MONTH_NAMES.get(tokens[1].lower())
+    if m1 is not None and tokens[0].isdigit():
+        return date(year, m1, int(tokens[0])), "day"
     return None
 
 
