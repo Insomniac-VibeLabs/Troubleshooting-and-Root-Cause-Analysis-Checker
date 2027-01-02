@@ -90,6 +90,14 @@ def _day_bounds(day: date, tz: tzinfo, end_of_period: bool) -> datetime:
     return datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=tz).astimezone(UTC)
 
 
+def _unit_timedelta(qty: int, unit: str) -> timedelta:
+    if unit == "m":
+        return timedelta(minutes=qty)
+    if unit == "h":
+        return timedelta(hours=qty)
+    return timedelta(days=qty)
+
+
 def _parse_relative(raw: str, tz: tzinfo, end_of_period: bool) -> datetime | None:
     low = raw.lower()
     now = datetime.now(tz=tz)
@@ -102,63 +110,61 @@ def _parse_relative(raw: str, tz: tzinfo, end_of_period: bool) -> datetime | Non
     match = _REL_AGO_RE.match(low)
     if not match:
         return None
-    qty = int(match.group(1))
-    unit = match.group(2)[0]
-    delta = (
-        timedelta(minutes=qty)
-        if unit == "m"
-        else timedelta(hours=qty)
-        if unit == "h"
-        else timedelta(days=qty)
-    )
+    delta = _unit_timedelta(int(match.group(1)), match.group(2)[0])
     return (now - delta).astimezone(UTC)
+
+
+def _resolve_hour(hour: int, ampm: str | None) -> int | None:
+    if not ampm:
+        return hour if 0 <= hour <= 23 else None
+    if not 1 <= hour <= 12:
+        return None
+    low = ampm.lower()
+    if low == "pm":
+        return 12 if hour == 12 else hour + 12
+    return 0 if hour == 12 else hour
+
+
+def _resolve_subpart(part: str | None, end_of_period: bool) -> int:
+    if part is not None:
+        return int(part)
+    return 59 if end_of_period else 0
 
 
 def _parse_time_component(text: str, end_of_period: bool) -> tuple[int, int, int] | None:
     match = _TIME_PART_RE.match(text.strip())
     if not match:
         return None
-    hour = int(match.group(1))
-    minute_s, second_s, ampm = match.group(2), match.group(3), match.group(4)
-    if ampm:
-        if not 1 <= hour <= 12:
-            return None
-        low = ampm.lower()
-        if low == "pm" and hour != 12:
-            hour += 12
-        elif low == "am" and hour == 12:
-            hour = 0
-    elif hour > 23:
+    hour = _resolve_hour(int(match.group(1)), match.group(4))
+    if hour is None:
         return None
-    minute = int(minute_s) if minute_s is not None else (59 if end_of_period else 0)
-    second = int(second_s) if second_s is not None else (59 if end_of_period else 0)
+    minute = _resolve_subpart(match.group(2), end_of_period)
+    second = _resolve_subpart(match.group(3), end_of_period)
     if minute > 59 or second > 59:
         return None
     return hour, minute, second
 
 
+def _optional_year(tokens: list[str], now_year: int) -> int:
+    if len(tokens) == 3 and tokens[2].isdigit() and len(tokens[2]) == 4:
+        return int(tokens[2])
+    return now_year
+
+
 def _parse_named_date(text: str, now_year: int) -> tuple[date, str] | None:
     """Parse month-name forms like 'Dec 2026', 'Dec 31', 'Dec 31 2026', or '31 Dec 2026'."""
     tokens = [t for t in text.replace(",", " ").split() if t]
-    if len(tokens) < 2 or len(tokens) > 3:
+    if not 2 <= len(tokens) <= 3:
         return None
     t0, t1 = tokens[0].lower(), tokens[1].lower()
+    year = _optional_year(tokens, now_year)
     if t0 in _MONTH_NAMES and tokens[1].isdigit():
-        month = _MONTH_NAMES[t0]
-        num = int(tokens[1])
+        month, num = _MONTH_NAMES[t0], int(tokens[1])
         if len(tokens) == 2 and len(tokens[1]) == 4:
             return date(num, month, 1), "month"
-        year = (
-            int(tokens[2]) if len(tokens) == 3 and tokens[2].isdigit() and len(tokens[2]) == 4 else now_year
-        )
         return date(year, month, num), "day"
     if tokens[0].isdigit() and t1 in _MONTH_NAMES:
-        day_num = int(tokens[0])
-        month = _MONTH_NAMES[t1]
-        year = (
-            int(tokens[2]) if len(tokens) == 3 and tokens[2].isdigit() and len(tokens[2]) == 4 else now_year
-        )
-        return date(year, month, day_num), "day"
+        return date(year, _MONTH_NAMES[t1], int(tokens[0])), "day"
     return None
 
 

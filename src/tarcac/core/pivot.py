@@ -460,18 +460,17 @@ def _match_fallback_hint(pivot: LogEvent) -> tuple[str, tuple[str, ...]]:
     return "", ()
 
 
-def _contextual_cause_and_fixes(
+def _base_cause_and_fixes(
     pivot: LogEvent,
-    ctx: _PivotContext,
+    decoded: str,
     finding: Finding | None,
-) -> tuple[str, tuple[str, ...]]:
+) -> tuple[list[str], tuple[str, ...]]:
     matched = finding or next(iter(evaluate_rules([pivot])), None)
     cause_parts: list[str] = []
-    if ctx.decoded:
-        cause_parts.append(_as_sentence(ctx.decoded))
+    if decoded:
+        cause_parts.append(_as_sentence(decoded))
     elif matched is not None and matched.likely_cause:
         cause_parts.append(_as_sentence(matched.likely_cause))
-
     fixes: tuple[str, ...] = matched.next_steps if matched and matched.next_steps else ()
     if not cause_parts or not fixes:
         hint_cause, hint_fixes = _match_fallback_hint(pivot)
@@ -479,7 +478,15 @@ def _contextual_cause_and_fixes(
             cause_parts.append(hint_cause)
         if not fixes and hint_fixes:
             fixes = hint_fixes
+    return cause_parts, fixes
 
+
+def _contextual_cause_and_fixes(
+    pivot: LogEvent,
+    ctx: _PivotContext,
+    finding: Finding | None,
+) -> tuple[str, tuple[str, ...]]:
+    cause_parts, fixes = _base_cause_and_fixes(pivot, ctx.decoded, finding)
     if ctx.preceding:
         first = ctx.preceding[0]
         cause_parts.append(

@@ -72,7 +72,7 @@ runner_state & state() {
     return instance;
 }
 
-void capture_log(ggml_log_level level, const char * text, void * /*unused*/) {
+void capture_log(ggml_log_level level, const char * text, void * /*unused*/) { // NOSONAR: C callback ABI requires void*
     static ggml_log_level last = GGML_LOG_LEVEL_NONE;
     if (level != GGML_LOG_LEVEL_CONT) {
         last = level;

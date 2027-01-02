@@ -41,7 +41,7 @@ _SHORT_LEVEL_MAP: dict[str, str] = {
     "t": "trace",
     "v": "debug",
 }
-_SPACE_OFFSET_RE = re.compile(r"\s+([+-]\d{2}:?\d{2}|Z)$")
+_SPACE_OFFSET_RE = re.compile(r" ([+-]\d{2}:?\d{2}|Z)$")
 _SYSLOG_3164 = re.compile(
     r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
     r"(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
